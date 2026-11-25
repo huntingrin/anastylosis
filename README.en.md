@@ -4,6 +4,8 @@
 
 **Take any black box apart, study it, and rebuild a copy you can verify.**
 
+Written in **Rust**: it compiles to a single standalone executable — no runtime dependencies, no background service, no Python installation.
+
 "Anastylosis" is an archaeology term: putting a collapsed temple back up using **its own stones**. You do not invent missing blocks — you mark them as missing, and every stone can be traced to where it came from. This tool applies the same discipline to web pages, programs, game packages and desktop apps: gather evidence first, rebuild second, verify last.
 
 ## What it is for
@@ -16,6 +18,12 @@ The program still runs; whoever wrote it is gone. `rc` does not promise "source 
 
 **3. A game package you have to inventory.**
 A client hands you a Unity / Unreal / Godot package and asks: which engine, how many assets, what kinds, where does the size go? `rc` returns an asset inventory and engine fingerprint instead of "it's a game".
+
+**4. A video whose technical makeup you need to pin down.**
+You have an MP4 and need checkable technical answers: container brand, duration, track count, per-track codec, fragmented or not, whether the header is at the front (faststart), and the creation time. With ffprobe installed it also adds bitrate, frame rate and per-stream parameters. All of it goes into the evidence ledger, archivable and re-checkable. It will not tell you how a shot was produced, and it does no AI-generation attribution.
+
+**5. An image you need to archive or check.**
+For a PNG or JPEG it reports format, dimensions, bit depth and color type, progressive or not, animated or not, EXIF/ICC presence, and a rough quality estimate. Useful for asset inventory, compliance records and bulk screening. It does not judge how the image was generated and does not reverse-engineer generation parameters.
 
 ## How it differs from "one-click AI cloning"
 
@@ -113,7 +121,7 @@ Once connected, the model can call `rc_probe`, `rc_run`, `rc_gate`, `rc_emit` an
 
 Stated plainly, what it **cannot** do right now:
 
-- **No shot-level video forensics.** It can say this is an MP4, how long, at what bitrate, where the keyframes are; it cannot say where a shot came from.
+- **No provenance for video or images.** For video it can state container, codecs, duration and tracks; for images, format, dimensions and EXIF/ICC. Neither can tell you how the footage was shot or how the image was generated.
 - **No web L4 without a browser.** No recording of real browser clicks, scrolling or network behaviour.
 - **No GUI.** v1.x is a command line plus MCP, with no desktop UI.
 - **Not a decompiler.** It produces a sourced structural draft, not readable source code.
