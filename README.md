@@ -1,50 +1,59 @@
-# anastylosis (`rc`)
+中文 | [English](README.en.md)
 
-anastylosis reconstructs an understanding of an artifact from evidence, the
-way archaeologists reassemble a monument from its own stones. It never invents
-what the evidence does not support. Point `rc` at a file, a URL, a binary, a
-game package or a macOS app and it produces graded claims (`O` observed, `D`
-derived, `I` inferred, `S` speculative), an append-only `evidence.jsonl`, and a
-human-readable `spec.md` plus `report.html`. Ring 2 can then emit a new
-artifact from those claims and gate it against the ledger.
+# anastylosis（命令名 `rc`）
 
-## Honest ceiling (v1.0)
+**把任何黑盒拆开研究，再据此重建一个可验证的副本。**
 
-| Domain | Ceiling | What that means |
-| ------ | ------- | --------------- |
-| Web | **L3** | Fetch + DOM/CSS facts + stack fingerprints; optional VLM page purpose; offline web scaffold emission and G5 trace. Web L4 needs browser behavioral capture (a Playwright-class sidecar), which is not shipped. |
-| Native (ELF/PE/Mach-O) | **L3**, L4 is local-only | Static parse (imports, sections, strings, arch, language). L4 behavioral replay executes the target on the host, only with `--allow-exec`. |
-| Game | **L2 + asset L3** | Unity/Unreal/Godot fingerprints and asset inventory. Full L4 game reconstruction is future work. |
-| Desktop (macOS) | **L3** | Bundles, plists, frameworks, signing. Behavioral L4 is future work. |
-| Image / video | **L2 only** | Container and pixel/stream facts. There is deliberately no L4 media reconstruction. |
+"Anastylosis" 是考古学的词：把一座倒塌的神庙，用它自己的石头重新立起来。不凭空补造，缺失的部件就老实标成缺失，每一块石头都能指出原来在哪。这个工具把同样的规矩用在网页、程序、游戏包和桌面应用上：先取证，再重建，最后验收。
 
-The Rust stack emits an evidence-cited scaffold from binary claims; it is not a
-source decompiler, and there is no source-domain driver.
+## 它解决什么问题
 
-## Install
+**1. 一个你想看懂、并且想重做的网页。**
+你手上有个页面，设计不错，但源文件拿不到，或者只剩一堆别人打包出来的产物。`rc` 会把页面抓下来，记录它用了哪些脚本、样式、字体和第三方组件（每条都带出处），输出一份人能读的说明和一份网页报告。看完你就知道这页是怎么搭起来的，也能据此写出自己的版本。
+
+**2. 一个你接手过来、却没有源码的旧程序。**
+程序还在跑，写它的人已经走了。`rc` 不做"还原成源码"这种承诺，而是回答更实用的问题：它是什么格式、用什么语言写的、链接了哪些库、里面有哪些特征字符串、跑起来表现如何（需要你显式允许执行）。这些事实写进证据账本，出问题时有据可查。
+
+**3. 一个需要盘点的游戏安装包。**
+客户给了一个 Unity / Unreal / Godot 的游戏包，你要回答：用的什么引擎、资源有多少、都是什么类型、体积怎么分布。`rc` 给出资产清单和引擎指纹，而不是一句"这是个游戏"。
+
+## 它和"AI 一键克隆"的区别
+
+很多工具的宣传是"给我一个链接，还你一个网站"。问题在于：你没法知道它抄对了多少，错的地方无从查证，同一份输入下次还可能给出不同结果。
+
+anastylosis 给每条结论都标一个可信度：
+
+- **O（实测）** —— 直接量出来或抓下来的，比如"这个文件 512 字节""响应头里有某个字段"。
+- **D（推导）** —— 从实测结果按固定规则算出来的，比如"这是 ELF 格式，所以多半是 Linux/Unix 程序"。
+- **I（推测）** —— 有依据但不确定的判断，比如"这个页面看起来是商品详情页"。
+- **S（猜想）** —— 只是可能性，明确标注"别当真"，用来提示下一步该查什么。
+
+这些结论按顺序追加进一份证据账本（`evidence.jsonl`），只增不改：每条都记录来源工具、版本和输入哈希，事后可以逐条复核，也可以对比两次运行的差异。
+
+然后是一句硬规矩：**没有验收的重建不算重建。**
+
+工具会跑一组检查（叫 G0 到 G5），从"每条结论有没有出处"一直查到"重建出来的文件能不能反向追溯回证据"。检查不过就是不过，不会因为"看起来差不多"而放行。
+
+## 三步上手
+
+### 1. 安装
+
+需要 Rust 工具链（1.86 或更新）。在项目目录里：
 
 ```sh
 cargo build --release
 ./target/release/rc --help
 ```
 
-Requires a stable Rust toolchain (edition 2024, rustc >= 1.85): no async, no daemon.
+没有后台服务，没有守护进程，编译完就是一个可执行文件。
 
-## Quick start
+### 2. 先探一探
+
+`probe` 只看不动：识别格式、猜测目标类型、列出打算做哪些检查，不写任何文件。
 
 ```sh
-rc probe crates/rc-cli/tests/fixtures/sample.elf
-rc run  crates/rc-cli/tests/fixtures/sample.mp4 --level L2 --yes --out ./out
-cp -R crates/rc-cli/tests/fixtures/run-web ./out-web   # offline web ledger
-rc emit ./out-web --stack web
-rc gate ./out-web --level L3
-rc drivers
-rc doctor
-rc mcp                # MCP server on stdio
-rc ledger show ./out
+rc probe path/to/sample.elf
 ```
-
-`rc probe` (detect, plan, no side effects):
 
 ```
 Artifact   sample.elf   512 B   sha256:38440d57...
@@ -55,99 +64,104 @@ Drivers    rc-driver-native, rc-driver-mock
 Plan       2 probes · est. $0.04 · ~2 min
 ```
 
-`rc run` (ingest -> drivers -> ledger -> spec/report):
+几行话读懂：这是什么文件、像什么、准备花多少钱和多久。
 
-```
-evidence    out/evidence.jsonl
-spec        out/spec.md
-report      out/report.html
-gate-report out/gate-report.json
-G0          PASS (11 claims)
-```
+### 3. 正式采集，然后验收
 
-`rc emit` (Ring 2; deterministic, offline):
-
-```
-emitted     README.md
-emitted     index.html
-emitted     styles.css
-emitted     trace.json
-claims used 8
+```sh
+rc run path/to/sample.elf --level L3 --yes --out ./out
+rc gate ./out --level L3
 ```
 
-`rc gate` (level ladder):
+`run` 会在 `./out` 里留下四样东西：证据账本 `evidence.jsonl`、人能读的说明 `spec.md`、网页报告 `report.html`、验收结果 `gate-report.json`。
+
+`gate` 的输出长这样：
 
 ```
-PASS  G0.observed-evidence   7 observed claim(s) carry evidence
-...
-PASS  G5.trace               not_run: no emitted artifact
+PASS  G0.observed-evidence  2 observed claim(s) carry evidence
+PASS  G0.derived-evidence   2 derived claim(s) carry evidence
+PASS  G0.ledger-integrity   6 claim id(s) unique and non-empty
+PASS  G1.id-reproducible    ...
+PASS  G5.trace              not_run: no emitted artifact
 GATE  PASS
 ```
 
-Gate levels: L0/L1 -> G0; L2 -> +G1; L3 -> +G5 (`not_run` allowed before an
-emit); L4 -> G2-G5, with G4 requiring `--allow-exec`.
+想让它真的产出一份重建草稿，就加一步 `rc emit ./out --stack web`（或 `rust`），产物落在 `out/rebuilt/`。
 
-## Model configuration
+### 它也是 MCP 服务
 
-Only the web driver uses a model, and only when a key is present. Every
-attempt is budgeted and recorded; failure degrades to an `I` claim and never
-fails the probe.
-
-| Variable | Default | Meaning |
-| -------- | ------- | ------- |
-| `RC_MODEL_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
-| `RC_MODEL_API_KEY` | unset | Enables model calls; unset disables them |
-| `RC_MODEL_DEFAULT` | `gpt-4o-mini` | Default model |
-| `RC_MODEL_CHEAP` | same as default | Model used for image description |
-| `RC_MODEL_BUDGET_USD` | `2.0` | Per-target budget; exceeding it emits `page.purpose.skipped` |
-
-Media and desktop VLM enrichment are deliberately extension points, not
-shipped behaviour.
-
-## MCP and skill
+`rc` 是命令行工具，同时也是一个 MCP 服务，可以直接挂到 Claude Code 或 Codex 上，让模型调用同一套取证和验收流程：
 
 ```sh
+rc mcp                     # 在标准输入输出上跑 MCP 服务
 claude mcp add rc -- "$PWD/target/release/rc" mcp
-cp -R skill/rc ~/.claude/skills/rc
 ```
 
-The MCP server speaks newline-delimited JSON-RPC 2.0 (MCP `2024-11-05`) and
-exposes `rc_probe`, `rc_run`, `rc_claims`, `rc_spec`, `rc_emit`, `rc_gate`,
-`rc_report`, `rc_ledger_diff`, `rc_budget` and `rc_drivers`.
+挂上之后，模型可以调用 `rc_probe`、`rc_run`、`rc_gate`、`rc_emit` 等工具，但它拿到的结论同样要过验收——不会因为"是模型说的"就免检。
 
-## Architecture
+## 现在能做到什么，做不到什么
+
+"L" 是理解层级，数字越大挖得越深，下一节有解释。
+
+| 对象 | 现在到哪一步 | 意思 |
+| --- | --- | --- |
+| 网页 | **L3** | 抓页面、记录结构与样式、识别技术栈，可选地让模型看一眼页面用途；能离线生成一份网页草稿并追溯来源。网页 L4 需要真实浏览器做行为录制，暂未提供。 |
+| 本地程序（ELF/PE/Mach-O） | **L3**，L4 限本机 | 静态解析导入表、段落、字符串、架构和语言；L4 的行为回放只在你显式加 `--allow-exec` 时才执行目标程序。 |
+| 游戏包 | **L2 + 资产 L3** | 识别 Unity/Unreal/Godot 并盘点资源。完整的游戏 L4 重建属于后续工作。 |
+| 桌面应用（macOS） | **L3** | 应用包、配置文件、框架、签名。行为级 L4 属于后续工作。 |
+| 图片 / 视频 | **仅 L2** | 容器格式和画面/码流事实。刻意不做媒体重建。 |
+
+明确说清楚现在**做不到**的：
+
+- **视频没有镜头级溯源。** 能告诉你这是 MP4、多长、码率多少、关键帧在哪；不能告诉你某个镜头是从哪来的。
+- **没有浏览器就没有网页 L4。** 不做真实浏览器里的点击、滚动、网络行为录制。
+- **没有图形界面。** v1.x 只有命令行和 MCP，不做桌面 UI。
+- **不是反编译器。** 它输出"有出处的结构草稿"，不是还原成可读源码。
+
+## 它怎么工作
+
+三个盒子，顺序固定：
 
 ```
-rc-core      grades, claims, ledger, spec, Level
-rc-ingest    L0/L1 sniffing, target graph
-rc-probe     Driver trait, registry, probe plan
-rc-engine    probe/run pipeline, behavioral smoke, report
-rc-gate      G0-G5 over the ledger and run dir
-rc-emit      Ring 2 scaffolds + trace.json
-rc-mcp       MCP stdio server
-rc-models    synchronous model client + budget
-rc-cli       `rc` argument parser and printer
-6 drivers    web, native, media, game, desktop, mock
+取证                  证据账本                    重建 + 验收
+──────────────       ────────────────────       ──────────────────
+五个域各查一遍    →   每条结论带来源和      →    生成 rebuilt/ 草稿
+网页 / 程序 /         可信度（O/D/I/S）           跑 G0–G5 检查
+游戏 / 桌面 /         只追加，不修改              不过就不算数
+图片视频
 ```
 
-Ring 1 is `ingest -> evidence -> spec -> report` for every domain. Ring 2 is
-`emit -> gate` and only starts from a graded ledger.
+**五个取证域**：网页、本地程序、游戏包、桌面应用、图片视频。每个域有自己的一套检查手段（内部叫"驱动"），彼此独立，结果都汇进同一本账。
 
-## Non-goals
+**证据账本**：整份报告的唯一事实来源。每条结论都写明"谁测的、用什么版本、输入是什么"，所以别人可以重跑一遍来核对。
 
-- No DRM, login or paywall bypass.
-- No 1:1 clone of copyrighted footage or code; media has no L4.
-- No GUI in v1.x.
-- No async runtime and no daemon.
-- Network is used only by the web driver and by an explicitly configured
-  model client.
+**重建 + 验收**：`emit` 从账本里挑出可用的结论生成草稿；`gate` 再检查草稿有没有编造、能不能追溯回账本。G0 查出处，G1 查可复现，G2 查推导依据，G3 查自相矛盾，G4 查行为是否一致（需要显式允许执行），G5 查产物能否追溯到证据。
 
-## Verify
+**理解层级 L0–L4**，一句话一个：
 
-```sh
-bash scripts/verify.sh
-```
+- **L0**：哈希、大小、文件头——先确认"这是什么格式"。
+- **L1**：在 L0 之上加字符串特征，猜"它大概是干什么的"。
+- **L2**：让各域的专业检查跑一遍，产出实际事实。
+- **L3**：能基于证据生成重建草稿，并检查草稿有没有出处。
+- **L4**：最严——交叉核对、矛盾检查、行为回放；执行目标程序必须你明确点头。
 
-That is the only supported check. It runs fmt, clippy, the workspace tests,
-Ring 1 probe/run paths, and a fully offline Ring 2 emit/gate/re-emit cycle that
-proves byte-identical `rebuilt/` output.
+## 常见问题
+
+**会不会侵权？**
+工具按"净室"思路设计：只记录可观察的事实和结构，不搬运受版权保护的具体内容；不绕过 DRM、不绕登录、不绕付费墙；对影视和音乐素材刻意不做一比一复制，媒体只做到 L2。用它做什么，责任在使用者。
+
+**要不要联网？**
+默认几乎不联网。只有两种情况会：抓取网页（这是网页取证本身），以及你显式配置了模型接口。其余全部离线，验收流程也能在断网机器上跑完。
+
+**要不要 GPU？**
+不要。没有本地大模型，没有训练，普通笔记本就能跑。
+
+**要花多少钱？**
+模型按量计费，只有你配了接口密钥才会产生费用。默认给每个目标设 2 美元上限，超了就跳过可选的模型步骤并在账本里注明，不会失控。
+
+## 项目状态与许可
+
+- 版本 **v1.0**，验收脚本覆盖 **128 个测试**，包括格式检查、静态检查，以及端到端的取证和重建流程。
+- 许可证 **Apache-2.0**，见 [LICENSE](LICENSE)。
+- 目前是**私有预览**：接口可能变动，欢迎试用和反馈。
+- 唯一的官方检查方式：`bash scripts/verify.sh`。
