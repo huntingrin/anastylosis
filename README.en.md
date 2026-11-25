@@ -6,7 +6,7 @@
 
 Written in **Rust**: it compiles to a single standalone executable — no runtime dependencies, no background service, no Python installation.
 
-"Anastylosis" is an archaeology term: putting a collapsed temple back up using **its own stones**. You do not invent missing blocks — you mark them as missing, and every stone can be traced to where it came from. This tool applies the same discipline to web pages, programs, game packages and desktop apps: gather evidence first, rebuild second, verify last.
+"Anastylosis" is an archaeology term: putting a collapsed temple back up using **its own stones**. You do not invent missing blocks — you mark them as missing, and every stone can be traced to where it came from. This tool applies the same discipline to web pages, programs, game packages, desktop apps, and image/video files: gather evidence first, rebuild second, verify last.
 
 ## What it is for
 
