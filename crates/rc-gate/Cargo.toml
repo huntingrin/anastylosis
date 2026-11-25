@@ -3,10 +3,13 @@ name = "rc-gate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "G0 evidence gate"
+description = "Evidence gates G0-G5"
 
 [dependencies]
 rc-core = { path = "../rc-core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

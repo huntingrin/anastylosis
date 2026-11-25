@@ -2,8 +2,9 @@
 //! `std::process::Command` against the binary cargo built for us.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn rc() -> Command {
@@ -118,23 +119,36 @@ fn drivers_lists_six_with_status() {
 }
 
 #[test]
-fn mcp_exits_non_zero_with_message() {
-    let output = rc().arg("mcp").output().expect("rc mcp");
-    assert_eq!(output.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        stdout.lines().count(),
-        1,
-        "mcp must print exactly one line: {stdout}"
-    );
+fn mcp_serves_initialize_over_stdio() {
+    let mut child = rc()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn rc mcp");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"test","version":"0"}}}}}}"#
+        )
+        .expect("write initialize");
+    }
+    drop(child.stdin.take());
+
+    let output = child.wait_with_output().expect("rc mcp output");
     assert!(
-        stdout.contains("MCP server not implemented in this build step"),
-        "stdout: {stdout}"
+        output.status.success(),
+        "mcp failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"serverInfo\""), "stdout: {stdout}");
+    assert!(stdout.contains("protocolVersion"), "stdout: {stdout}");
 }
 
 #[test]
-fn emit_exits_non_zero_as_not_implemented() {
+fn emit_fails_without_evidence() {
     let run_dir = temp_dir("emit");
     let output = rc()
         .arg("emit")
@@ -144,10 +158,7 @@ fn emit_exits_non_zero_as_not_implemented() {
         .expect("rc emit");
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("not implemented in this build step") && stdout.contains("NotImplemented"),
-        "stdout: {stdout}"
-    );
+    assert!(stdout.contains("emit failed:"), "stdout: {stdout}");
     fs::remove_dir_all(&run_dir).ok();
 }
 
@@ -210,7 +221,7 @@ fn run_mp4_writes_the_four_artifacts() {
 
     let rechecked = rc().arg("gate").arg(&out).output().expect("gate");
     assert!(rechecked.status.success());
-    assert!(String::from_utf8_lossy(&rechecked.stdout).contains("G0  PASS"));
+    assert!(String::from_utf8_lossy(&rechecked.stdout).contains("GATE  PASS"));
 
     fs::remove_dir_all(&out).ok();
 }
@@ -227,7 +238,7 @@ fn gate_cli_fails_on_observed_claim_without_evidence() {
     let output = rc().arg("gate").arg(&dir).output().expect("rc gate");
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("G0  FAIL"), "stdout: {stdout}");
+    assert!(stdout.contains("GATE  FAIL"), "stdout: {stdout}");
     assert!(stdout.contains("G0.observed-evidence"), "stdout: {stdout}");
 
     fs::remove_dir_all(&dir).ok();
@@ -270,18 +281,54 @@ fn run_unknown_bin_writes_bundle_and_passes_gate() {
 }
 
 #[test]
-fn gate_above_l2_reports_unimplemented_gate() {
-    let dir = temp_dir("gate-l3");
-    fs::write(dir.join("evidence.jsonl"), "").expect("empty ledger");
+fn gate_l3_without_rebuilt_reports_not_run() {
+    let out = temp_dir("gate-l3");
+    let run = rc()
+        .arg("run")
+        .arg(fixture("sample.mp4"))
+        .args(["--level", "L2", "--yes", "--out"])
+        .arg(&out)
+        .output()
+        .expect("rc run");
+    assert!(run.status.success());
+
     let output = rc()
         .args(["gate", "--level", "L3"])
-        .arg(&dir)
+        .arg(&out)
         .output()
         .expect("rc gate --level L3");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("not_run:"), "stdout: {stdout}");
+    fs::remove_dir_all(&out).ok();
+}
+
+#[test]
+fn gate_l4_without_cases_exits_one() {
+    let out = temp_dir("gate-l4");
+    let run = rc()
+        .arg("run")
+        .arg(fixture("sample.mp4"))
+        .args(["--level", "L2", "--yes", "--out"])
+        .arg(&out)
+        .output()
+        .expect("rc run");
+    assert!(run.status.success());
+
+    let output = rc()
+        .args(["gate", "--level", "L4", "--allow-exec"])
+        .arg(&out)
+        .output()
+        .expect("rc gate --level L4");
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("G3 not implemented"), "stdout: {stdout}");
-    fs::remove_dir_all(&dir).ok();
+    assert!(stdout.contains("G4.behavioral-cases"), "stdout: {stdout}");
+    fs::remove_dir_all(&out).ok();
 }
 
 #[test]

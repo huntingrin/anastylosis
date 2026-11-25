@@ -169,6 +169,34 @@ pub fn run(options: &RunOptions) -> Result<RunOutcome> {
     let mut spec = Spec::from_ledger(&ledger);
     spec.behaviors = behaviors;
 
+    // Persist the recorded behavioral case(s) so G4 can replay them. A case
+    // with no argv in the spec is materialized against the analyzed target.
+    if !spec.behaviors.is_empty() {
+        let cases_path = options.out.join("cases.json");
+        let records: Vec<serde_json::Value> = spec
+            .behaviors
+            .iter()
+            .map(|case| {
+                let argv = if case.argv.is_empty() {
+                    vec![artifact.uri.clone()]
+                } else {
+                    case.argv.clone()
+                };
+                json!({
+                    "name": case.name,
+                    "argv": argv,
+                    "expect_exit": case.expect_exit,
+                    "expect_stdout_sha256": case.expect_stdout_sha256,
+                    "timeout_ms": SMOKE_TIMEOUT.as_millis() as u64,
+                })
+            })
+            .collect();
+        let cases = serde_json::to_string_pretty(&records)
+            .context("failed to serialize behavioral cases")?;
+        fs::write(&cases_path, format!("{cases}\n"))
+            .with_context(|| format!("failed to write {}", cases_path.display()))?;
+    }
+
     let evidence_path = options.out.join("evidence.jsonl");
     let spec_path = options.out.join("spec.md");
     let report_path = options.out.join("report.html");
@@ -538,7 +566,43 @@ mod tests {
         assert!(outcome.gate.passed);
         let spec = fs::read_to_string(out.join("spec.md")).expect("spec");
         assert!(!spec.contains("smoke-noargs"));
+        assert!(
+            !out.join("cases.json").exists(),
+            "no case was recorded, so no cases.json"
+        );
         assert!(outcome.warnings.iter().any(|w| w.contains("emit ring")));
+        fs::remove_dir_all(&out).ok();
+    }
+
+    #[test]
+    fn l4_with_allow_exec_persists_cases_json() {
+        let Some(target) = ["/bin/true", "/usr/bin/true"]
+            .iter()
+            .find(|path| PathBuf::from(path).is_file())
+        else {
+            eprintln!("no system true binary; skipping");
+            return;
+        };
+        let out = temp_dir("cases");
+        let options = RunOptions {
+            target: target.to_string(),
+            level: Level::L4,
+            out: out.clone(),
+            allow_exec: true,
+        };
+        run(&options).expect("run");
+        let raw = fs::read_to_string(out.join("cases.json")).expect("cases.json");
+        let cases: serde_json::Value = serde_json::from_str(&raw).expect("cases json");
+        let cases = cases.as_array().expect("array of cases");
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0]["name"], "smoke-noargs");
+        assert_eq!(cases[0]["argv"][0], target.to_string());
+        assert_eq!(cases[0]["expect_exit"], 0);
+        assert_eq!(
+            cases[0]["expect_stdout_sha256"],
+            rc_core::Hash::of_bytes(b"").to_string()
+        );
+        assert_eq!(cases[0]["timeout_ms"], 10_000);
         fs::remove_dir_all(&out).ok();
     }
 }

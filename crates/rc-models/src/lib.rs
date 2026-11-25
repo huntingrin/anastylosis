@@ -272,7 +272,11 @@ impl ModelClient {
             content_parts.push(json!({
                 "type": "image_url",
                 "image_url": {
-                    "url": format!("data:image/png;base64,{}", base64_encode(image)),
+                    "url": format!(
+                        "data:{};base64,{}",
+                        image_mime(image),
+                        base64_encode(image)
+                    ),
                 },
             }));
         }
@@ -504,6 +508,22 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn image_mime(input: &[u8]) -> &'static str {
+    if input.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if input.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if input.len() >= 12 && &input[0..4] == b"RIFF" && &input[8..12] == b"WEBP" {
+        "image/webp"
+    } else if input.starts_with(b"GIF87a") || input.starts_with(b"GIF89a") {
+        "image/gif"
+    } else {
+        // Unknown bytes keep the historical default rather than inventing a
+        // type the gateway will reject.
+        "image/png"
+    }
+}
+
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -688,6 +708,19 @@ mod tests {
         assert_error(client.complete("gpt-4o-mini", "hello", &[]), |err| {
             matches!(err, ModelError::NotConfigured)
         });
+    }
+
+    #[test]
+    fn image_mime_sniffs_magic() {
+        assert_eq!(image_mime(b"\x89PNG\r\n\x1a\nrest"), "image/png");
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F'];
+        assert_eq!(image_mime(&jpeg), "image/jpeg");
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&[0, 0, 0, 0]);
+        webp.extend_from_slice(b"WEBP");
+        assert_eq!(image_mime(&webp), "image/webp");
+        assert_eq!(image_mime(b"GIF89a...."), "image/gif");
+        assert_eq!(image_mime(b"not-an-image"), "image/png");
     }
 
     #[test]

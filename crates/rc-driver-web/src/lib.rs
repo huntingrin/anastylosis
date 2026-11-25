@@ -12,6 +12,7 @@ mod scan;
 use std::time::Duration;
 
 use rc_core::{Artifact, Claim, Domain, Grade, Hash, Method};
+use rc_models::{ModelClient, ModelConfig, ModelError};
 use rc_probe::Driver;
 use serde_json::{Value, json};
 use url::Url;
@@ -147,7 +148,7 @@ fn run(artifact: &Artifact, deadline: &fetch::Deadline) -> Result<Vec<Claim>, St
         ));
     }
 
-    emit_purpose(artifact, &base, &facts, &mut claims);
+    emit_purpose(artifact, &base, &facts, deadline, &mut claims);
 
     claims.push(claim(
         artifact,
@@ -343,24 +344,116 @@ fn fetch_stylesheets(
 
 /// `page.purpose` needs a vision model plus a resolvable `og:image`. This lane
 /// does not link `rc-models`, so the honest outcome is an `unavailable` claim.
-fn emit_purpose(artifact: &Artifact, base: &Url, facts: &scan::HtmlFacts, claims: &mut Vec<Claim>) {
+const PURPOSE_PROMPT: &str = "Describe the product purpose of this page in one sentence.";
+const PURPOSE_IMAGE_CAP: u64 = 2 * 1024 * 1024;
+const PURPOSE_IMAGE_BUDGET: Duration = Duration::from_secs(5);
+
+/// Optional VLM enrichment. Only runs when a model key is configured, and it
+/// never fails the probe: budget and transport problems become `I` claims.
+fn emit_purpose(
+    artifact: &Artifact,
+    base: &Url,
+    facts: &scan::HtmlFacts,
+    deadline: &fetch::Deadline,
+    claims: &mut Vec<Claim>,
+) {
+    let config = ModelConfig::from_env();
+    if !config.is_configured() {
+        return;
+    }
     let Some(og_image) = facts.og_image.as_ref().and_then(|src| base.join(src).ok()) else {
         return;
     };
-    if std::env::var("RC_MODEL_API_KEY").is_err() {
+    if og_image.origin() != base.origin() && og_image.scheme() != "https" {
         return;
     }
-    claims.push(claim(
-        artifact,
-        "page.purpose.unavailable",
-        json!({
-            "reason": "rc-models Vision client is not linked into this lane",
-            "og_image": og_image.as_str(),
-        }),
-        Grade::I,
-        Vec::new(),
-        json!({"url": artifact.uri}),
-    ));
+
+    let params = json!({
+        "url": artifact.uri,
+        "og_image": og_image.as_str(),
+        "model": config.cheap_model,
+    });
+    let image = match fetch::get(
+        deadline,
+        og_image.as_str(),
+        PURPOSE_IMAGE_CAP,
+        PURPOSE_IMAGE_BUDGET,
+        "og:image",
+    ) {
+        Ok(fetched) if fetched.status < 400 => fetched.body,
+        Ok(fetched) => {
+            claims.push(claim(
+                artifact,
+                "page.purpose.unavailable",
+                json!({"reason": format!("http {}", fetched.status), "og_image": og_image.as_str()}),
+                Grade::I,
+                Vec::new(),
+                params,
+            ));
+            return;
+        }
+        Err(reason) => {
+            claims.push(claim(
+                artifact,
+                "page.purpose.unavailable",
+                json!({"reason": reason, "og_image": og_image.as_str()}),
+                Grade::I,
+                Vec::new(),
+                params,
+            ));
+            return;
+        }
+    };
+    if image.is_empty() {
+        claims.push(claim(
+            artifact,
+            "page.purpose.unavailable",
+            json!({"reason": "empty image", "og_image": og_image.as_str()}),
+            Grade::I,
+            Vec::new(),
+            params,
+        ));
+        return;
+    }
+
+    let image_hash = Hash::of_bytes(&image);
+    let model = config.cheap_model.clone();
+    let mut client = ModelClient::new(config);
+    let images = vec![image];
+    match client.complete(&model, PURPOSE_PROMPT, &images) {
+        Ok((text, usage)) => claims.push(claim(
+            artifact,
+            "page.purpose",
+            json!({"text": text, "model": usage.model, "prompt_hash": usage.prompt_hash}),
+            Grade::I,
+            vec![image_hash],
+            params,
+        )),
+        Err(error) => {
+            if matches!(
+                error.downcast_ref::<ModelError>(),
+                Some(ModelError::BudgetExceeded { .. })
+            ) {
+                claims.push(claim(
+                    artifact,
+                    "page.purpose.skipped",
+                    json!({"reason": "budget", "og_image": og_image.as_str()}),
+                    Grade::I,
+                    Vec::new(),
+                    params,
+                ));
+            } else {
+                claims.push(claim(
+                    artifact,
+                    "page.purpose.unavailable",
+                    json!({"reason": error.to_string(), "og_image": og_image.as_str()}),
+                    Grade::I,
+                    Vec::new(),
+                    params,
+                ));
+            }
+        }
+    }
 }
 
 fn claim(

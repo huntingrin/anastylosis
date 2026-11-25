@@ -1016,6 +1016,7 @@ name = "rc-driver-web"
 version = "0.1.0"
 dependencies = [
  "rc-core",
+ "rc-models",
  "rc-probe",
  "scraper",
  "serde",
@@ -1030,7 +1031,10 @@ name = "rc-emit"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "thiserror",
+ "rc-core",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1059,6 +1063,7 @@ dependencies = [
  "rc-core",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1076,8 +1081,12 @@ name = "rc-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rc-core",
+ "rc-emit",
  "rc-engine",
- "thiserror",
+ "rc-gate",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Ring 2 emit surface (not implemented in this build step)"
+description = "Ring 2 emit surface: rebuild a web or Rust scaffold from graded claims"
 
 [dependencies]
 anyhow.workspace = true
-thiserror.workspace = true
+rc-core = { path = "../rc-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

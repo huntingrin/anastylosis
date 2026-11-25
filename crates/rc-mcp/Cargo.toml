@@ -4,9 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "MCP stdio server surface (not implemented in this build step)"
+description = "MCP stdio server exposing the rc pipeline as tools"
 
 [dependencies]
+rc-core = { path = "../rc-core" }
 rc-engine = { path = "../rc-engine" }
+rc-emit = { path = "../rc-emit" }
+rc-gate = { path = "../rc-gate" }
 anyhow.workspace = true
-thiserror.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

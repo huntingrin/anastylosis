@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rc_core::{Format, Ledger, Level};
 use rc_engine::RunOptions;
 use rc_ingest::is_url;
+use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -75,13 +76,16 @@ enum Command {
         #[command(subcommand)]
         command: LedgerCommand,
     },
-    /// Re-run a gate on an existing ledger.
+    /// Run the gates for a level on an existing run directory.
     Gate {
         /// Directory containing evidence.jsonl.
         dir: PathBuf,
-        /// Gate level: L0-L2 run G0, L3/L4 select their gate.
+        /// Gate level: L0-L2 run G0/G1, L3 adds G5, L4 adds G2-G4.
         #[arg(long, value_enum, ignore_case = true, default_value = "L2")]
         level: LevelArg,
+        /// Permit G4 to replay behavioral cases.
+        #[arg(long)]
+        allow_exec: bool,
     },
 }
 
@@ -165,7 +169,11 @@ fn execute() -> Result<i32> {
         Command::Ledger { command } => match command {
             LedgerCommand::Show { dir } => ledger_show(&dir),
         },
-        Command::Gate { dir, level } => gate(&dir, level),
+        Command::Gate {
+            dir,
+            level,
+            allow_exec,
+        } => gate(&dir, level, allow_exec),
     }
 }
 
@@ -307,8 +315,8 @@ fn ledger_show(dir: &Path) -> Result<i32> {
     Ok(0)
 }
 
-fn gate(dir: &Path, level: LevelArg) -> Result<i32> {
-    match rc_gate::run(level.into(), dir, false) {
+fn gate(dir: &Path, level: LevelArg, allow_exec: bool) -> Result<i32> {
+    match rc_gate::run(level.into(), dir, allow_exec) {
         Ok(report) => {
             for (name, passed, detail) in &report.checks {
                 outln!(
@@ -318,7 +326,15 @@ fn gate(dir: &Path, level: LevelArg) -> Result<i32> {
                     detail
                 );
             }
-            outln!("G0  {}", if report.passed { "PASS" } else { "FAIL" });
+            let report_path = dir.join("gate-report.json");
+            fs::write(
+                &report_path,
+                report
+                    .to_json_pretty()
+                    .context("failed to serialize gate report")?,
+            )
+            .with_context(|| format!("failed to write {}", report_path.display()))?;
+            outln!("GATE  {}", if report.passed { "PASS" } else { "FAIL" });
             Ok(if report.passed { 0 } else { 1 })
         }
         Err(error) => {
@@ -339,15 +355,14 @@ fn drivers() -> Result<i32> {
 fn emit(run_dir: &Path, stack: StackArg) -> Result<i32> {
     match rc_emit::emit(run_dir, stack.into()) {
         Ok(report) => {
-            outln!(
-                "emitted {} file(s) from {} claim(s)",
-                report.files.len(),
-                report.claims_used
-            );
+            for file in &report.files {
+                outln!("emitted     {file}");
+            }
+            outln!("claims used {}", report.claims_used);
             Ok(0)
         }
-        Err(_) => {
-            outln!("emit is not implemented in this build step: NotImplemented");
+        Err(error) => {
+            outln!("emit failed: {error}");
             Ok(1)
         }
     }

@@ -152,14 +152,18 @@ The M0 mock driver accepts every artifact and emits exactly three claims: one
 
 ## 8. Gates
 
-| Gate | Question | Status |
-| ---- | -------- | ------ |
-| **G0** | Do all `O`/`D` claims carry evidence, and are ids unique? | **implemented** |
-| G1 | Are claims reproducible from `method` + `inputs_hash`? | not in M0 |
-| G2 | Do promoted claims cite a non-model probe? | not in M0 |
-| G3 | Does the spec contradict any claim or counter-claim? | not in M0 |
-| G4 | Do behavioral cases pass on the target? | not in M0 |
-| G5 | Does the derived artifact meet the stated goal without overclaiming? | not in M0 |
+| Gate | Question | Implemented |
+| ---- | -------- | ----------- |
+| **G0** | Do all `O`/`D` claims carry evidence, and are ids unique? | yes — L0+ |
+| G1 | Are claims reproducible from `method` + `inputs_hash`? | yes — L2+ |
+| G2 | Do derived claims cite non-model evidence that resolves? | yes — L4 only |
+| G3 | Do observed claims contradict each other or their counters? | yes — L4 only |
+| G4 | Do behavioral cases match exit code + stdout hash? | yes — L4 only, `--allow-exec` required |
+| G5 | Is the emitted artifact traceable into the ledger? | yes — L3 reports `not_run`, L4 enforces |
+
+Level ladder: `L0`/`L1` run G0; `L2` adds G1; `L3` adds G5 (missing
+`rebuilt/trace.json` is `not_run:` rather than a failure); `L4` adds G2, G3
+and G4. G4 never spawns anything unless the caller passes `allow_exec`.
 
 G0 output (`gate-report.json`):
 
@@ -193,8 +197,9 @@ to id integrity.
 | ----- | ------- |
 | L0 | Hash, size, magic-byte format. |
 | L1 | L0 + string fingerprints and profile hints. |
-| L2 | L1 + driver probes (M0: mock only). |
-| L3/L4 | Emit ring: derive/emit new artifacts. Not in M0; `rc run` says so and continues at the kernel level. |
+| L2 | L1 + driver probes (all six drivers). |
+| L3 | Ring 2 for understanding: `rc emit` scaffolds `rebuilt/`; G5 traces it or reports `not_run`. |
+| L4 | G2-G4 enforce evidence resolution, contradiction checks and behavioral replay; native targets may be executed only with `--allow-exec`. |
 
 ## 11. Behavioral smoke case (L3/L4)
 

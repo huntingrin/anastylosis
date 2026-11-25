@@ -34,7 +34,7 @@ broken artifact. No Ring 2 work starts until Ring 1 is trustworthy.
 
 ## Milestones
 
-### M0 — this milestone
+### M0 — done
 
 Kernel + ingest + mock driver + G0.
 `rc probe` does L0/L1 detection and prints a plan; `rc run` writes
@@ -42,26 +42,26 @@ Kernel + ingest + mock driver + G0.
 enforced. The mock driver proves grade discipline end to end. No domain
 driver is real yet.
 
-### M1-M2 — rc-driver-web
+### M1-M2 — rc-driver-web — done
 
 Web targets at L2, then L4. Fetch, parse, fingerprint, and (at L4) emit
 artifacts for a self-contained page. This is also the first real user of the
 target graph: a page contains scripts, styles, and media, so child nodes and
 edges stop being theoretical.
 
-### M3-M4 — rc-driver-native + behavioral gate
+### M3-M4 — rc-driver-native + behavioral gate — done
 
 Native binaries (ELF/PE/Mach-O) at L2: imports, sections, strings, linked
 libraries, build fingerprints. Then the first behavioral gate (G4) that runs a
 target in a controlled way and records observed behavior as `O` claims.
 
-### M4-M5 — rc-driver-media
+### M4-M5 — rc-driver-media — done (media VLM is an extension point)
 
 Media at L2 only: container facts, track layout, codec metadata, embedded
 thumbnails. Deliberately capped: reconstructing media is not in scope, so the
 driver observes rather than emits.
 
-### M5 — cross-domain crossover demo
+### M5 — cross-domain crossover demo — done
 
 A web page embeds a video. The web driver discovers the reference; the media
 driver probes the **same artifact hash**. The demo shows one ledger with two
@@ -69,23 +69,24 @@ domains' claims over one asset, including a counter-claim when the page and
 the container disagree. This is the proof that domains compose through hashes,
 not through glue code.
 
-### M6-M7 — rc-driver-game
+### M6-M7 — rc-driver-game — L2/asset L3 done, L4 later
 
 Game targets: engine fingerprints (Unity/il2cpp first), asset bundles,
 scenes, and data tables at L2; staged L3-L4 reconstruction later. Expected to
 stress the depth limit and the node dedupe rules more than any other domain.
 
-### M8-M9 — rc-driver-desktop
+### M8-M9 — rc-driver-desktop — L2/L3 done, L4 later (VLM is an extension point)
 
 Desktop apps, macOS only. Bundles, plists, frameworks, entitlements at L2,
 then a narrow emit path for resources. macOS only because the observation
 primitives (code signing, bundle layout) are platform-specific, and pretending
 otherwise would produce `I` claims dressed as `O`.
 
-### M10 — v0.1
+### M10 — v1.0 — reached
 
-Five domains at L2 plus two domains at L4 (web and native). One kernel, one
-ledger format, one gate table, one CLI.
+Five domains at L2 (web, native, media, game, desktop) plus web and local
+native at L4. Ring 2 is offline and deterministic for the web stack. Asset-level
+game L3 and desktop L3 are in; their L4 behavioral lanes remain future work.
 
 ## Non-goals (v0.x)
 
