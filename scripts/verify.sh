@@ -7,7 +7,8 @@ cargo test --workspace
 tmp="$(mktemp -d)"
 tmp_unknown="$(mktemp -d)"
 tmp_web="$(mktemp -d)"
-trap 'rm -rf "$tmp" "$tmp_unknown" "$tmp_web"' EXIT
+tmp_native="$(mktemp -d)"
+trap 'rm -rf "$tmp" "$tmp_unknown" "$tmp_web" "$tmp_native"' EXIT
 cargo run -q -p rc-cli -- probe crates/rc-cli/tests/fixtures/sample.elf | grep -q ELF
 cargo run -q -p rc-cli -- run crates/rc-cli/tests/fixtures/sample.mp4 --level L2 --yes --out "$tmp"
 test -f "$tmp/evidence.jsonl"
@@ -40,6 +41,14 @@ first="$(hashes "$tmp_web")"
 cargo run -q -p rc-cli -- emit "$tmp_web" --stack web
 second="$(hashes "$tmp_web")"
 test "$first" = "$second"
+
+# Native L4 end-to-end: run with behavioral replay, emit the Rust scaffold, gate L4.
+cargo run -q -p rc-cli -- run /bin/echo --level L4 --allow-exec --yes --out "$tmp_native"
+test -f "$tmp_native/cases.json"
+cargo run -q -p rc-cli -- emit "$tmp_native" --stack rust
+test -f "$tmp_native/rebuilt/src/main.rs"
+cargo run -q -p rc-cli -- gate "$tmp_native" --level L4 --allow-exec
+grep -q '"passed": *true' "$tmp_native/gate-report.json"
 
 cargo run -q -p rc-cli -- doctor
 echo "VERIFY OK"

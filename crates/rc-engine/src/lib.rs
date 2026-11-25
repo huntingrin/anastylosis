@@ -137,7 +137,7 @@ pub fn run(options: &RunOptions) -> Result<RunOutcome> {
     let mut warnings = Vec::new();
     if options.level.needs_emit_ring() {
         warnings.push(format!(
-            "Level {} requested: the emit ring is not in this build step; G0 still applies.",
+            "Level {} requested: the emit ring is a separate step; run `rc emit` to build the Ring 2 scaffold.",
             options.level
         ));
     }

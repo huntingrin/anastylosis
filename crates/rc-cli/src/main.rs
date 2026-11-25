@@ -371,8 +371,8 @@ fn emit(run_dir: &Path, stack: StackArg) -> Result<i32> {
 fn mcp() -> Result<i32> {
     match rc_mcp::serve_stdio() {
         Ok(()) => Ok(0),
-        Err(_) => {
-            outln!("MCP server not implemented in this build step");
+        Err(error) => {
+            outln!("MCP server failed to start: {error}");
             Ok(1)
         }
     }

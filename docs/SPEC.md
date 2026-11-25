@@ -7,9 +7,11 @@ observation, and what it merely guessed. Conclusions are for humans and for
 
 - Toolchain: `rustc 1.86.0 (05f9846f8 2025-03-31)`, `cargo 1.86.0`.
 - Edition: **2024** (requires Rust >= 1.85).
-- Executable: `rc`. Crates: `rc-core`, `rc-ingest`, `rc-probe`,
-  `rc-driver-mock`, `rc-gate`, `rc-cli`.
-- Everything is synchronous. No async, no network calls at runtime.
+- Executable: `rc`. Crates: `rc-core`, `rc-ingest`, `rc-probe`, `rc-engine`,
+  `rc-gate`, `rc-emit`, `rc-mcp`, `rc-models`, `rc-cli`, and the six
+  `rc-driver-*` crates.
+- Everything is synchronous. Network access is limited to `rc-driver-web`
+  fetches and to an explicitly configured model client.
 
 ## 1. Grades
 
@@ -144,8 +146,9 @@ trait Driver {
   Every claim it emits carries the driver in `method`.
 - Drivers may emit `O`/`D` only for facts they actually measured or derived.
   Model-based interpretation is `I`/`S`.
-- Drivers never write files, never call the network, and never mutate the
-  ledger. The caller owns persistence.
+- Drivers never write files and never mutate the ledger. Only
+  `rc-driver-web` performs bounded network fetches. The caller owns
+  persistence.
 
 The M0 mock driver accepts every artifact and emits exactly three claims: one
 `O` (format observed), one `D` (size bucket), one `I` (guessed purpose).
@@ -221,4 +224,9 @@ and appends one behavior case to the spec:
 
 Without `--allow-exec` nothing is executed. If the process cannot start (or
 times out), the engine records an `I` claim `behavior.error` and continues; a
-failed smoke never fails the run. G3/G4 remain frozen stubs in this wave.
+failed smoke never fails the run.
+
+At L4, G3 enforces claim value agreement and rejects counter-evidence that is
+also asserted as observed. G4 replays the recorded behavioral cases and
+requires the exit code and stdout hash to match; it executes the target only
+when `--allow-exec` is passed.

@@ -12,12 +12,14 @@ artifact from those claims and gate it against the ledger.
 
 | Domain | Ceiling | What that means |
 | ------ | ------- | --------------- |
-| Web | **L4** | Fetch + DOM/CSS facts + stack fingerprints; optional VLM page purpose; offline web scaffold emission and G5 trace. |
+| Web | **L3** | Fetch + DOM/CSS facts + stack fingerprints; optional VLM page purpose; offline web scaffold emission and G5 trace. Web L4 needs browser behavioral capture (a Playwright-class sidecar), which is not shipped. |
 | Native (ELF/PE/Mach-O) | **L3**, L4 is local-only | Static parse (imports, sections, strings, arch, language). L4 behavioral replay executes the target on the host, only with `--allow-exec`. |
-| Source | **L4** | The Rust stack emitter derives a scaffold from binary evidence; no source is decompiled line-by-line. |
 | Game | **L2 + asset L3** | Unity/Unreal/Godot fingerprints and asset inventory. Full L4 game reconstruction is future work. |
 | Desktop (macOS) | **L3** | Bundles, plists, frameworks, signing. Behavioral L4 is future work. |
 | Image / video | **L2 only** | Container and pixel/stream facts. There is deliberately no L4 media reconstruction. |
+
+The Rust stack emits an evidence-cited scaffold from binary claims; it is not a
+source decompiler, and there is no source-domain driver.
 
 ## Install
 
@@ -33,8 +35,9 @@ Requires a stable Rust toolchain (edition 2024, rustc >= 1.85): no async, no dae
 ```sh
 rc probe crates/rc-cli/tests/fixtures/sample.elf
 rc run  crates/rc-cli/tests/fixtures/sample.mp4 --level L2 --yes --out ./out
-rc emit ./out --stack web
-rc gate ./out --level L3
+cp -R crates/rc-cli/tests/fixtures/run-web ./out-web   # offline web ledger
+rc emit ./out-web --stack web
+rc gate ./out-web --level L3
 rc drivers
 rc doctor
 rc mcp                # MCP server on stdio
@@ -109,8 +112,8 @@ cp -R skill/rc ~/.claude/skills/rc
 ```
 
 The MCP server speaks newline-delimited JSON-RPC 2.0 (MCP `2024-11-05`) and
-exposes `rc_probe`, `rc_run`, `rc_claims`, `rc_emit`, `rc_gate`, `rc_budget`
-and `rc_ledger_diff`.
+exposes `rc_probe`, `rc_run`, `rc_claims`, `rc_spec`, `rc_emit`, `rc_gate`,
+`rc_report`, `rc_ledger_diff`, `rc_budget` and `rc_drivers`.
 
 ## Architecture
 
