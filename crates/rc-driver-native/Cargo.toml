@@ -4,8 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Driver surface for the native domain (stub in this build step)"
+description = "L2 native-binary driver (ELF, PE, Mach-O) emitting graded structural evidence"
 
 [dependencies]
 rc-core = { path = "../rc-core" }
 rc-probe = { path = "../rc-probe" }
+goblin = { workspace = true }
+iced-x86 = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

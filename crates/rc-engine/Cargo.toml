@@ -1,0 +1,21 @@
+[package]
+name = "rc-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Probe/run pipeline shared by the CLI and MCP"
+
+[dependencies]
+rc-core = { path = "../rc-core" }
+rc-ingest = { path = "../rc-ingest" }
+rc-probe = { path = "../rc-probe" }
+rc-gate = { path = "../rc-gate" }
+rc-driver-mock = { path = "../rc-driver-mock" }
+rc-driver-web = { path = "../rc-driver-web" }
+rc-driver-native = { path = "../rc-driver-native" }
+rc-driver-media = { path = "../rc-driver-media" }
+rc-driver-game = { path = "../rc-driver-game" }
+rc-driver-desktop = { path = "../rc-driver-desktop" }
+anyhow.workspace = true
+serde_json.workspace = true

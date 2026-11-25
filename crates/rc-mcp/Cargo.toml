@@ -7,5 +7,6 @@ publish = false
 description = "MCP stdio server surface (not implemented in this build step)"
 
 [dependencies]
+rc-engine = { path = "../rc-engine" }
 anyhow.workspace = true
 thiserror.workspace = true

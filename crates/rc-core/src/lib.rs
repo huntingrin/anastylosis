@@ -172,6 +172,66 @@ impl fmt::Display for Format {
 
 pub const HASH_PREFIX: &str = "sha256:";
 
+/// Analysis depth. One shared definition for the CLI, engine and gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    L0,
+    L1,
+    L2,
+    L3,
+    L4,
+}
+
+impl Level {
+    pub const ALL: [Level; 5] = [Level::L0, Level::L1, Level::L2, Level::L3, Level::L4];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::L0 => "L0",
+            Level::L1 => "L1",
+            Level::L2 => "L2",
+            Level::L3 => "L3",
+            Level::L4 => "L4",
+        }
+    }
+
+    /// L2 and above run driver probes.
+    pub fn runs_drivers(self) -> bool {
+        self >= Level::L2
+    }
+
+    /// L3/L4 are the emit ring.
+    pub fn needs_emit_ring(self) -> bool {
+        self >= Level::L3
+    }
+}
+
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid level {0:?}: expected L0, L1, L2, L3 or L4")]
+pub struct LevelError(String);
+
+impl FromStr for Level {
+    type Err = LevelError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_uppercase().as_str() {
+            "L0" => Ok(Level::L0),
+            "L1" => Ok(Level::L1),
+            "L2" => Ok(Level::L2),
+            "L3" => Ok(Level::L3),
+            "L4" => Ok(Level::L4),
+            _ => Err(LevelError(s.to_string())),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum HashError {
     #[error("hash is missing the {HASH_PREFIX:?} prefix")]
@@ -416,6 +476,19 @@ mod tests {
             h,
         );
         assert_eq!(a.id, b.id);
+    }
+
+    #[test]
+    fn level_round_trips_and_orders() {
+        assert_eq!(Level::L2.as_str(), "L2");
+        assert_eq!(Level::L3.to_string(), "L3");
+        assert_eq!("l2".parse::<Level>().expect("parse"), Level::L2);
+        assert!("L9".parse::<Level>().is_err());
+        assert!(Level::L2.runs_drivers());
+        assert!(!Level::L1.runs_drivers());
+        assert!(Level::L3.needs_emit_ring());
+        assert!(Level::L2 < Level::L3);
+        assert_eq!(serde_json::to_string(&Level::L4).unwrap(), "\"l4\"");
     }
 
     #[test]

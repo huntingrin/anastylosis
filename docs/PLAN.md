@@ -107,6 +107,7 @@ indicative; the rule is one writer per crate per wave.
 | `rc-core` | Evidence kernel: grades, claims, ledger, spec rendering. Frozen in M0. | 0 (frozen) |
 | `rc-ingest` | L0/L1 detection, target graph, archive enumeration behind `classify_with_archives`. | 1 |
 | `rc-probe` | Driver trait, registry, probe planning. Frozen in Wave 0. | 0 (frozen) |
+| `rc-engine` | Probe/run pipeline shared by the CLI and MCP; owns the L3/L4 behavioral smoke case. | 4 |
 | `rc-gate` | G0 live; G1-G5 are failing stubs until their gates land. | 1-5 |
 | `rc-models` | Model config, usage accounting, `Vision` trait (no network yet). | 1 |
 | `rc-emit` | Ring 2 emission entry point (`Stack`: web/rust). | 6 |
@@ -123,3 +124,7 @@ Every driver stub accepts its formats and returns an empty claim set: an empty
 probe is an honest "nothing observed yet", never a conclusion. `rc drivers`
 prints `id | accepts | status(real|stub)`; `rc mcp` and `rc emit` exit non-zero
 with a one-line "not implemented in this build step" until their waves land.
+
+All six drivers are real as of the integration wave: `rc drivers` reports
+`real` for web, native, media, game, desktop and mock, and `rc run` collects
+their claims. `rc-cli` is now a thin argument parser over `rc-engine`.

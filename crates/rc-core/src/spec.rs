@@ -12,13 +12,14 @@ pub struct SpecNode {
     pub claims: Vec<String>,
 }
 
-/// A behavior case. M0 records none; the shape is frozen for later drivers.
+/// A behavioral smoke case: command line, stdin identity, observed outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Case {
-    pub id: String,
     pub name: String,
-    pub given: String,
-    pub expect: String,
+    pub argv: Vec<String>,
+    pub stdin_hash: String,
+    pub expect_exit: i32,
+    pub expect_stdout_sha256: String,
 }
 
 /// Human-readable projection of the evidence ledger. Never authoritative.
@@ -100,12 +101,22 @@ impl Spec {
 
         let _ = writeln!(md, "## Behaviors\n");
         if self.behaviors.is_empty() {
-            let _ = writeln!(md, "_none recorded in M0_");
+            let _ = writeln!(md, "_none recorded in this build step_");
         } else {
             for case in &self.behaviors {
-                let _ = writeln!(md, "### {} — {}\n", case.id, case.name);
-                let _ = writeln!(md, "- given: {}", case.given);
-                let _ = writeln!(md, "- expect: {}\n", case.expect);
+                let _ = writeln!(md, "### {}\n", case.name);
+                let _ = writeln!(
+                    md,
+                    "- argv: {}",
+                    if case.argv.is_empty() {
+                        "[]".to_string()
+                    } else {
+                        format!("[{}]", case.argv.join(", "))
+                    }
+                );
+                let _ = writeln!(md, "- stdin: `{}`", case.stdin_hash);
+                let _ = writeln!(md, "- expect exit: {}", case.expect_exit);
+                let _ = writeln!(md, "- expect stdout: `{}`\n", case.expect_stdout_sha256);
             }
         }
 

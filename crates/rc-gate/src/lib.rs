@@ -4,9 +4,10 @@
 //! at least one evidence hash. Inferred (I) and speculative (S) claims are
 //! exempt. G1-G5 are documented in `docs/SPEC.md` but not implemented here.
 
-use rc_core::{Grade, Ledger};
+use rc_core::{Grade, Ledger, Level};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::Path;
 
 /// A gate result. Each check is `(name, passed, detail)`; JSON serializes it
 /// as a three-element array, which is the frozen M0 shape.
@@ -30,6 +31,20 @@ impl GateReport {
 }
 
 pub struct Gate;
+
+/// Load the ledger in `run_dir` and apply the highest gate available at
+/// `level`. L0-L2 run G0; L3/L4 are frozen stubs that fail loudly until their
+/// gates land.
+pub fn run(level: Level, run_dir: &Path, _allow_exec: bool) -> anyhow::Result<GateReport> {
+    match level {
+        Level::L0 | Level::L1 | Level::L2 => {
+            let ledger = Ledger::load(run_dir.join("evidence.jsonl"))?;
+            Ok(Gate::g0(&ledger))
+        }
+        Level::L3 => anyhow::bail!("G3 not implemented in this build step"),
+        Level::L4 => anyhow::bail!("G4 not implemented in this build step"),
+    }
+}
 
 impl Gate {
     /// G0: observed and derived claims must carry evidence.
@@ -265,6 +280,22 @@ mod tests {
             assert!(!report.checks[0].1);
             assert!(report.checks[0].2.contains("not implemented"));
         }
+    }
+
+    #[test]
+    fn run_gates_by_level_and_loads_the_ledger() {
+        let dir = std::env::temp_dir().join(format!("rc-gate-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ledger = Ledger::new();
+        ledger.push(claim(Grade::O));
+        ledger.write_jsonl(dir.join("evidence.jsonl")).unwrap();
+
+        let g0 = run(Level::L2, &dir, false).expect("G0 runs");
+        assert!(g0.passed);
+        let error = run(Level::L3, &dir, false).expect_err("G3 is a stub");
+        assert!(error.to_string().contains("G3 not implemented"));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

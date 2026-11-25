@@ -29,6 +29,15 @@ impl Registry {
         Self::default()
     }
 
+    /// Adopt an already-built driver vector (the engine's `registry()`).
+    pub fn from_drivers(drivers: Vec<Box<dyn Driver>>) -> Self {
+        Self { drivers }
+    }
+
+    pub fn into_drivers(self) -> Vec<Box<dyn Driver>> {
+        self.drivers
+    }
+
     pub fn register(&mut self, driver: Box<dyn Driver>) {
         self.drivers.push(driver);
     }

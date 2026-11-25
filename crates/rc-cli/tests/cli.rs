@@ -113,8 +113,8 @@ fn drivers_lists_six_with_status() {
             "missing {id} in:\n{stdout}"
         );
     }
-    assert_eq!(rows.iter().filter(|row| row.contains("stub")).count(), 5);
-    assert_eq!(rows.iter().filter(|row| row.contains("real")).count(), 1);
+    assert_eq!(rows.iter().filter(|row| row.contains("stub")).count(), 0);
+    assert_eq!(rows.iter().filter(|row| row.contains("real")).count(), 6);
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn run_mp4_writes_the_four_artifacts() {
     assert!(gate.contains("\"passed\": true"), "gate: {gate}");
 
     let evidence = fs::read_to_string(out.join("evidence.jsonl")).expect("evidence");
-    assert_eq!(evidence.lines().count(), 5, "evidence: {evidence}");
+    assert_eq!(evidence.lines().count(), 11, "evidence: {evidence}");
     assert!(
         evidence
             .lines()
@@ -204,7 +204,7 @@ fn run_mp4_writes_the_four_artifacts() {
     assert!(shown.status.success());
     assert_eq!(
         String::from_utf8_lossy(&shown.stdout).lines().count(),
-        5,
+        11,
         "ledger show prints one claim per line"
     );
 
@@ -282,6 +282,31 @@ fn gate_above_l2_reports_unimplemented_gate() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("G3 not implemented"), "stdout: {stdout}");
     fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn run_native_l4_with_allow_exec_records_smoke_case() {
+    let out = temp_dir("run-smoke");
+    let output = rc()
+        .arg("run")
+        .arg(env!("CARGO_BIN_EXE_rc"))
+        .args(["--level", "L4", "--yes", "--allow-exec", "--out"])
+        .arg(&out)
+        .output()
+        .expect("run rc run");
+
+    assert!(
+        output.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let spec = fs::read_to_string(out.join("spec.md")).expect("spec");
+    assert!(spec.contains("smoke-noargs"), "spec: {spec}");
+    assert!(spec.contains("expect exit:"), "spec: {spec}");
+    let gate = fs::read_to_string(out.join("gate-report.json")).expect("gate report");
+    assert!(gate.contains("\"passed\": true"), "gate: {gate}");
+
+    fs::remove_dir_all(&out).ok();
 }
 
 #[test]

@@ -4,8 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Driver surface for the game domain (stub in this build step)"
+description = "L2 game-package driver: engine signature detection and asset inventory over zip/apk containers"
 
 [dependencies]
 rc-core = { path = "../rc-core" }
 rc-probe = { path = "../rc-probe" }
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

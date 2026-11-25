@@ -195,3 +195,25 @@ to id integrity.
 | L1 | L0 + string fingerprints and profile hints. |
 | L2 | L1 + driver probes (M0: mock only). |
 | L3/L4 | Emit ring: derive/emit new artifacts. Not in M0; `rc run` says so and continues at the kernel level. |
+
+## 11. Behavioral smoke case (L3/L4)
+
+When `rc run` is called at `--level L3` or `L4` **and** `--allow-exec` is
+passed **and** the root artifact is ELF/PE/Mach-O, the engine runs the target
+with no arguments, empty stdin, a temporary working directory and a 10 s
+watchdog. It records three observed claims:
+
+- `behavior.exit` — `{ "code": <i32> }`
+- `behavior.stdout.sha256` — `{ "sha256": "sha256:<hex>", "bytes": <n> }`
+- `behavior.stderr.sha256` — `{ "sha256": "sha256:<hex>", "bytes": <n> }`
+
+and appends one behavior case to the spec:
+
+```json
+{ "name": "smoke-noargs", "argv": [], "stdin_hash": "sha256:<hex>",
+  "expect_exit": 0, "expect_stdout_sha256": "sha256:<hex>" }
+```
+
+Without `--allow-exec` nothing is executed. If the process cannot start (or
+times out), the engine records an `I` claim `behavior.error` and continues; a
+failed smoke never fails the run. G3/G4 remain frozen stubs in this wave.

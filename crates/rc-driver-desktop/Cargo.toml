@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Driver surface for the desktop domain (stub in this build step)"
+description = "L2 macOS desktop-app driver: Mach-O and bundle inspection"
 
 [dependencies]
 rc-core = { path = "../rc-core" }
 rc-probe = { path = "../rc-probe" }
+goblin.workspace = true
+plist.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
