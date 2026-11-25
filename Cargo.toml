@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rc-core",
+    "crates/rc-ingest",
+    "crates/rc-probe",
+    "crates/rc-driver-mock",
+    "crates/rc-gate",
+    "crates/rc-cli",
+    "crates/rc-models",
+    "crates/rc-emit",
+    "crates/rc-mcp",
+    "crates/rc-driver-web",
+    "crates/rc-driver-native",
+    "crates/rc-driver-media",
+    "crates/rc-driver-game",
+    "crates/rc-driver-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+anyhow = "1"
+ureq = { version = "3", features = ["json"] }
+scraper = "0.24"
+url = "2"
+goblin = "0.10"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+plist = "1"
+iced-x86 = { version = "1", default-features = false, features = ["decoder", "std"] }
+tempfile = "3"

@@ -1,0 +1,12 @@
+[package]
+name = "rc-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Evidence kernel: grades, artifacts, claims, ledgers, and spec rendering"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "rc-driver-mock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Mock driver: proves grade discipline end to end"
+
+[dependencies]
+rc-core = { path = "../rc-core" }
+rc-probe = { path = "../rc-probe" }
+serde_json.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "rc-ingest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "L0/L1 ingest: format sniffing, fingerprints, and target graphs"
+
+[dependencies]
+rc-core = { path = "../rc-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

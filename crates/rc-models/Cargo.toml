@@ -1,0 +1,10 @@
+[package]
+name = "rc-models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Model client surface (no network in this build step)"
+
+[dependencies]
+thiserror.workspace = true

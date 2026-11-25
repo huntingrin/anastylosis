@@ -1,0 +1,11 @@
+[package]
+name = "rc-driver-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Driver surface for the desktop domain (stub in this build step)"
+
+[dependencies]
+rc-core = { path = "../rc-core" }
+rc-probe = { path = "../rc-probe" }

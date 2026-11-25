@@ -1,0 +1,27 @@
+[package]
+name = "rc-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "anastylosis command line (rc)"
+
+[[bin]]
+name = "rc"
+path = "src/main.rs"
+
+[dependencies]
+rc-core = { path = "../rc-core" }
+rc-ingest = { path = "../rc-ingest" }
+rc-probe = { path = "../rc-probe" }
+rc-driver-mock = { path = "../rc-driver-mock" }
+rc-driver-web = { path = "../rc-driver-web" }
+rc-driver-native = { path = "../rc-driver-native" }
+rc-driver-media = { path = "../rc-driver-media" }
+rc-driver-game = { path = "../rc-driver-game" }
+rc-driver-desktop = { path = "../rc-driver-desktop" }
+rc-emit = { path = "../rc-emit" }
+rc-gate = { path = "../rc-gate" }
+rc-mcp = { path = "../rc-mcp" }
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true

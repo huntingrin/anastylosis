@@ -1,0 +1,11 @@
+[package]
+name = "rc-emit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Ring 2 emit surface (not implemented in this build step)"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true

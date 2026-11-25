@@ -1,0 +1,11 @@
+[package]
+name = "rc-probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Driver contract, registry, and probe planning"
+
+[dependencies]
+rc-core = { path = "../rc-core" }
+rc-ingest = { path = "../rc-ingest" }
+serde_json.workspace = true
