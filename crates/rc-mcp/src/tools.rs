@@ -9,7 +9,6 @@ use anyhow::{Context, bail};
 use rc_core::{Grade, Ledger, Level};
 use rc_engine::{ProbeOutcome, RunOptions};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -75,7 +74,7 @@ pub fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "rc_ledger_diff",
-            "description": "Diff two run directories by claim identity, returning added, removed and changed claim ids.",
+            "description": "Diff two run directories by claim identity, returning added, removed and changed claim ids. Claims are compared by (subject, predicate) and grade/value content, so duplicates and in-place mutations are reported.",
             "inputSchema": schema(json!({
                 "run_a": {"type": "string", "description": "Baseline run directory."},
                 "run_b": {"type": "string", "description": "Comparison run directory."}
@@ -173,7 +172,6 @@ fn rc_probe(args: &Value) -> anyhow::Result<Value> {
         "plan": {
             "drivers": plan.drivers,
             "probes": plan.probes,
-            "est_usd": plan.est_usd,
             "est_minutes": plan.est_minutes,
             "notes": plan.notes,
         },
@@ -298,27 +296,12 @@ fn rc_ledger_diff(args: &Value) -> anyhow::Result<Value> {
     let a = load_ledger(&a_dir)?;
     let b = load_ledger(&b_dir)?;
 
-    let a_map = claim_index(&a);
-    let b_map = claim_index(&b);
-
-    let mut added = Vec::new();
-    let mut changed = Vec::new();
-    for (key, id) in &b_map {
-        match a_map.get(key) {
-            None => added.push(id.clone()),
-            Some(previous) if previous != id => changed.push(id.clone()),
-            Some(_) => {}
-        }
-    }
-
-    let mut removed = Vec::new();
-    for (key, id) in &a_map {
-        if !b_map.contains_key(key) {
-            removed.push(id.clone());
-        }
-    }
-
-    Ok(json!({"added": added, "removed": removed, "changed": changed}))
+    let diff = a.diff(&b);
+    Ok(json!({
+        "added": diff.added.iter().map(|claim| claim.id.clone()).collect::<Vec<_>>(),
+        "removed": diff.removed.iter().map(|claim| claim.id.clone()).collect::<Vec<_>>(),
+        "changed": diff.changed.iter().map(|claim| claim.after.clone()).collect::<Vec<_>>(),
+    }))
 }
 
 fn rc_budget(args: &Value) -> anyhow::Result<Value> {
@@ -382,19 +365,6 @@ fn load_ledger(dir: &Path) -> anyhow::Result<Ledger> {
         .with_context(|| format!("cannot load evidence from {}", dir.display()))
 }
 
-fn claim_index(ledger: &Ledger) -> BTreeMap<(String, String), String> {
-    ledger
-        .claims()
-        .iter()
-        .map(|claim| {
-            (
-                (claim.subject.clone(), claim.predicate.clone()),
-                claim.id.clone(),
-            )
-        })
-        .collect()
-}
-
 fn spent_from_calls(dir: &Path) -> f64 {
     let Ok(text) = std::fs::read_to_string(dir.join("calls.jsonl")) else {
         return 0.0;
@@ -421,4 +391,54 @@ fn default_run_dir() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     std::env::temp_dir().join(format!("rc-mcp-run-{}-{stamp}", std::process::id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rc_core::{Claim, Domain, Hash, Method};
+
+    fn claim(value: &str, grade: Grade) -> Claim {
+        Claim::new(
+            Domain::Unknown,
+            "subject",
+            "predicate",
+            json!({"v": value}),
+            grade,
+            Vec::new(),
+            Method::new("test", "0"),
+            Hash::of_bytes(b"mcp-diff"),
+        )
+    }
+
+    fn write(dir: &Path, claims: &[Claim]) {
+        let text: String = claims
+            .iter()
+            .map(|claim| format!("{}\n", serde_json::to_string(claim).unwrap()))
+            .collect();
+        std::fs::write(dir.join("evidence.jsonl"), text).unwrap();
+    }
+
+    #[test]
+    fn rc_ledger_diff_keeps_shape_and_reports_value_mutation() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let base = claim("one", Grade::I);
+        let extra = claim("two", Grade::I);
+        write(a.path(), std::slice::from_ref(&base));
+
+        // Value mutated in place: the id is stale but content differs.
+        let mut mutated = base.clone();
+        mutated.value = json!({"v": "two"});
+        write(b.path(), &[mutated, extra.clone()]);
+
+        let out = rc_ledger_diff(&json!({"run_a": a.path(), "run_b": b.path()})).unwrap();
+
+        assert_eq!(out["added"], json!([extra.id]));
+        assert_eq!(out["removed"], json!([]));
+        assert_eq!(out["changed"], json!([base.id]));
+        assert!(out["added"].is_array());
+        assert!(out["removed"].is_array());
+        assert!(out["changed"].is_array());
+    }
 }

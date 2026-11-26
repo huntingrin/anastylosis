@@ -3,8 +3,8 @@
 //! Media is a **hard L2 ceiling** in this product: the driver observes the
 //! container and track layout and refuses to reconstruct content. Every
 //! container fact comes from our own byte-level parsers; `ffprobe` and
-//! `ffmpeg` are optional enrichments that are only used when the binaries are
-//! already on `PATH` (and, for frame extraction, only when `RC_ALLOW_EXEC=1`).
+//! `ffmpeg` are optional enrichments that only run when the caller passed
+//! `allow_exec` in the driver config (and, for frame extraction, only for MP4).
 //!
 //! Claims are graded honestly: container bytes are `O`, arithmetic on them is
 //! `D`, and anything a heuristic guesses is `D` with the basis in the value.
@@ -15,9 +15,8 @@ mod png;
 mod proc;
 
 use rc_core::{Artifact, Claim, Domain, Format, Grade, Hash, Method};
-use rc_probe::Driver;
+use rc_probe::{Driver, DriverConfig};
 use serde_json::{Value, json};
-use std::env;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -28,7 +27,15 @@ pub const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 const TOOL: &str = "rc-driver-media";
 
 #[derive(Debug, Default, Clone, Copy)]
-pub struct MediaDriver;
+pub struct MediaDriver {
+    allow_exec: bool,
+}
+
+impl MediaDriver {
+    pub fn new(allow_exec: bool) -> Self {
+        Self { allow_exec }
+    }
+}
 
 impl Driver for MediaDriver {
     fn id(&self) -> &'static str {
@@ -40,53 +47,56 @@ impl Driver for MediaDriver {
     }
 
     fn probe(&self, artifact: &Artifact) -> Vec<Claim> {
-        probe(artifact)
+        self.probe_with(artifact, None)
     }
 }
 
-pub fn driver() -> Box<dyn Driver> {
-    Box::new(MediaDriver)
+impl MediaDriver {
+    /// Probe with an optional ffprobe path override (tests inject a stub).
+    fn probe_with(&self, artifact: &Artifact, ffprobe: Option<&Path>) -> Vec<Claim> {
+        if !self.accepts(artifact) {
+            return vec![error_claim(
+                artifact,
+                format!("format {} is not handled by this driver", artifact.format),
+            )];
+        }
+
+        let (bytes, read_truncated) = match read_limited(&artifact.uri) {
+            Ok(read) => read,
+            Err(err) => return vec![error_claim(artifact, err)],
+        };
+
+        let kind = sniff(&bytes, artifact.format);
+        let read_bytes = bytes.len() as u64;
+        let truncated_read = read_truncated || artifact.size > read_bytes;
+        let mut claims = Vec::new();
+
+        match kind {
+            Format::Png => match png::parse(&bytes) {
+                Ok(facts) => emit_png(artifact, &facts, read_bytes, truncated_read, &mut claims),
+                Err(err) => claims.push(error_claim(artifact, format!("png: {err}"))),
+            },
+            Format::Jpeg => match jpeg::parse(&bytes) {
+                Ok(facts) => emit_jpeg(artifact, &facts, read_bytes, truncated_read, &mut claims),
+                Err(err) => claims.push(error_claim(artifact, format!("jpeg: {err}"))),
+            },
+            Format::Mp4 => match mp4::parse(&bytes) {
+                Ok(facts) => emit_mp4(artifact, &facts, read_bytes, truncated_read, &mut claims),
+                Err(err) => claims.push(error_claim(artifact, format!("mp4: {err}"))),
+            },
+            other => claims.push(error_claim(
+                artifact,
+                format!("bytes do not look like PNG/JPEG/MP4 (sniffed {other})"),
+            )),
+        }
+
+        enrich(artifact, kind, self.allow_exec, ffprobe, &mut claims);
+        claims
+    }
 }
 
-fn probe(artifact: &Artifact) -> Vec<Claim> {
-    if !MediaDriver.accepts(artifact) {
-        return vec![error_claim(
-            artifact,
-            format!("format {} is not handled by this driver", artifact.format),
-        )];
-    }
-
-    let (bytes, read_truncated) = match read_limited(&artifact.uri) {
-        Ok(read) => read,
-        Err(err) => return vec![error_claim(artifact, err)],
-    };
-
-    let kind = sniff(&bytes, artifact.format);
-    let read_bytes = bytes.len() as u64;
-    let truncated_read = read_truncated || artifact.size > read_bytes;
-    let mut claims = Vec::new();
-
-    match kind {
-        Format::Png => match png::parse(&bytes) {
-            Ok(facts) => emit_png(artifact, &facts, read_bytes, truncated_read, &mut claims),
-            Err(err) => claims.push(error_claim(artifact, format!("png: {err}"))),
-        },
-        Format::Jpeg => match jpeg::parse(&bytes) {
-            Ok(facts) => emit_jpeg(artifact, &facts, read_bytes, truncated_read, &mut claims),
-            Err(err) => claims.push(error_claim(artifact, format!("jpeg: {err}"))),
-        },
-        Format::Mp4 => match mp4::parse(&bytes) {
-            Ok(facts) => emit_mp4(artifact, &facts, read_bytes, truncated_read, &mut claims),
-            Err(err) => claims.push(error_claim(artifact, format!("mp4: {err}"))),
-        },
-        other => claims.push(error_claim(
-            artifact,
-            format!("bytes do not look like PNG/JPEG/MP4 (sniffed {other})"),
-        )),
-    }
-
-    enrich(artifact, kind, &mut claims);
-    claims
+pub fn driver(config: &DriverConfig) -> Box<dyn Driver> {
+    Box::new(MediaDriver::new(config.allow_exec))
 }
 
 /// Read at most [`MAX_READ_BYTES`], reporting whether the file was longer.
@@ -325,8 +335,27 @@ fn mp4_creation_iso(seconds_since_1904: u64) -> Option<String> {
     Some(rc_core::rfc3339_from_unix(unix))
 }
 
-fn enrich(artifact: &Artifact, kind: Format, claims: &mut Vec<Claim>) {
-    if let Some(binary) = proc::find_on_path("ffprobe") {
+fn enrich(
+    artifact: &Artifact,
+    kind: Format,
+    allow_exec: bool,
+    ffprobe_override: Option<&Path>,
+    claims: &mut Vec<Claim>,
+) {
+    if !allow_exec {
+        claims.push(claim(
+            artifact,
+            "media.ffprobe.skipped",
+            json!({"binary": "ffprobe", "reason": "allow_exec=false"}),
+            Grade::I,
+        ));
+        return;
+    }
+
+    let binary = ffprobe_override
+        .map(Path::to_path_buf)
+        .or_else(|| proc::find_on_path("ffprobe"));
+    if let Some(binary) = binary {
         match proc::ffprobe(&binary, Path::new(&artifact.uri)) {
             Ok(facts) => claims.push(claim(artifact, "media.ffprobe", facts.to_value(), Grade::O)),
             Err(err) => claims.push(claim(
@@ -345,7 +374,7 @@ fn enrich(artifact: &Artifact, kind: Format, claims: &mut Vec<Claim>) {
         ));
     }
 
-    if !matches!(kind, Format::Mp4) || env::var("RC_ALLOW_EXEC").as_deref() != Ok("1") {
+    if !matches!(kind, Format::Mp4) {
         return;
     }
     let Some(binary) = proc::find_on_path("ffmpeg") else {
@@ -420,6 +449,7 @@ fn error_claim(artifact: &Artifact, message: impl Into<String>) -> Claim {
 mod tests {
     use super::*;
     use std::io::Write as _;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     struct Fixture {
@@ -442,7 +472,7 @@ mod tests {
     }
 
     fn claims_for(fixture: &Fixture) -> Vec<Claim> {
-        let claims = driver().probe(&fixture.artifact);
+        let claims = MediaDriver::default().probe(&fixture.artifact);
         assert!(!claims.is_empty(), "probe must never return an empty vec");
         claims
     }
@@ -545,10 +575,10 @@ mod tests {
         let png_artifact = Artifact::new(Hash::of_bytes(b"p"), "p", 1, Format::Png);
         let jpeg_artifact = Artifact::new(Hash::of_bytes(b"j"), "j", 1, Format::Jpeg);
         let elf = Artifact::new(Hash::of_bytes(b"e"), "e", 1, Format::Elf);
-        assert!(driver().accepts(&mp4));
-        assert!(driver().accepts(&png_artifact));
-        assert!(driver().accepts(&jpeg_artifact));
-        assert!(!driver().accepts(&elf));
+        assert!(MediaDriver::default().accepts(&mp4));
+        assert!(MediaDriver::default().accepts(&png_artifact));
+        assert!(MediaDriver::default().accepts(&jpeg_artifact));
+        assert!(!MediaDriver::default().accepts(&elf));
     }
 
     #[test]
@@ -710,5 +740,77 @@ mod tests {
         let claims = claims_for(&fixture);
         assert!(find(&claims, "probe.error").is_some(), "{claims:?}");
         assert!(find(&claims, "media.container").is_none());
+    }
+
+    #[cfg(unix)]
+    fn ffprobe_stub(dir: &Path, marker: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("ffprobe");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.to_string_lossy()),
+        )
+        .expect("write stub");
+        let mut permissions = fs::metadata(&script).expect("stub metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).expect("chmod stub");
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_allow_exec_ffprobe_is_never_spawned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("spawned");
+        let stub = ffprobe_stub(dir.path(), &marker);
+
+        let fixture = fixture(&mp4_minimal(), Format::Mp4);
+        let claims = MediaDriver::new(false).probe_with(&fixture.artifact, Some(&stub));
+
+        assert!(!marker.exists(), "ffprobe must not run without allow_exec");
+        assert!(
+            find(&claims, "media.ffprobe.skipped").is_some(),
+            "{claims:?}"
+        );
+        assert!(find(&claims, "media.ffprobe").is_none(), "{claims:?}");
+        assert!(find(&claims, "media.container").is_some(), "{claims:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_allow_exec_ffprobe_is_spawned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("spawned");
+        let stub = ffprobe_stub(dir.path(), &marker);
+
+        let fixture = fixture(&mp4_minimal(), Format::Mp4);
+        let claims = MediaDriver::new(true).probe_with(&fixture.artifact, Some(&stub));
+
+        assert!(
+            marker.exists(),
+            "ffprobe should run when allow_exec is true"
+        );
+        assert!(find(&claims, "media.ffprobe.error").is_some(), "{claims:?}");
+        assert!(find(&claims, "media.container").is_some(), "{claims:?}");
+    }
+
+    #[test]
+    fn sample_mp4_with_allow_exec_emits_container_claims() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rc-cli/tests/fixtures/sample.mp4");
+        let Ok(bytes) = fs::read(&path) else {
+            eprintln!("sample.mp4 fixture missing; skipping");
+            return;
+        };
+        let artifact = Artifact::new(
+            Hash::of_bytes(&bytes),
+            path.to_string_lossy().into_owned(),
+            bytes.len() as u64,
+            Format::Mp4,
+        );
+        let claims = MediaDriver::new(true).probe(&artifact);
+        assert!(find(&claims, "media.container").is_some(), "{claims:?}");
+        assert!(find(&claims, "video.major_brand").is_some(), "{claims:?}");
     }
 }

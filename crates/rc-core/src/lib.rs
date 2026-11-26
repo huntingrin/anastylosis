@@ -9,7 +9,7 @@ mod ledger;
 mod spec;
 mod time;
 
-pub use ledger::{ArtifactStore, Ledger, LedgerError};
+pub use ledger::{ArtifactStore, ChangedClaim, ClaimRef, Ledger, LedgerDiff, LedgerError};
 pub use spec::{Case, Spec, SpecNode};
 pub use time::{now_rfc3339, rfc3339_from_unix};
 

@@ -209,24 +209,17 @@ impl Ingest {
     }
 
     fn classify_path(&self, path: &Path) -> Result<TargetGraph, IngestError> {
-        let mut file = File::open(path).map_err(|e| io_error(path, e))?;
-        let size = file.metadata().map_err(|e| io_error(path, e))?.len();
-
-        let mut window = vec![0u8; SNIFF_WINDOW];
-        let mut filled = 0;
-        while filled < SNIFF_WINDOW {
-            match file.read(&mut window[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(io_error(path, e)),
+        if path.is_dir() {
+            if is_bundle(path) {
+                return self.classify_bundle(path);
             }
+            return Err(IngestError::Unsupported(format!(
+                "{} is a directory, not a macOS .app bundle",
+                path.display()
+            )));
         }
-        window.truncate(filled);
 
-        file.seek(SeekFrom::Start(0))
-            .map_err(|e| io_error(path, e))?;
-        let hash = Hash::of_reader(&mut file).map_err(|e| io_error(path, e))?;
+        let (hash, size, window) = inspect_file(path)?;
 
         let format = sniff_container(&window);
         let profiles = fingerprint_profiles(&window);
@@ -278,7 +271,65 @@ impl Ingest {
         Ok(graph)
     }
 
-    /// Attach a child node, enforcing the depth limit and hash dedupe.
+    /// Classify a macOS `.app` bundle. The root node owns the bundle's
+    /// executable: its bytes are what a driver can read and hash, while the
+    /// bundle root and Info.plist are kept as claims so the bundle survives
+    /// canonicalization.
+    fn classify_bundle(&self, root: &Path) -> Result<TargetGraph, IngestError> {
+        let executable = bundle_executable(root)?;
+        let bundle_uri = fs::canonicalize(root)
+            .unwrap_or_else(|_| PathBuf::from(root))
+            .display()
+            .to_string();
+        let exe_uri = fs::canonicalize(&executable)
+            .unwrap_or_else(|_| executable.clone())
+            .display()
+            .to_string();
+        let (hash, size, window) = inspect_file(Path::new(&exe_uri))?;
+        let format = sniff_container(&window);
+
+        let artifact = Artifact::new(hash.clone(), exe_uri.clone(), size, format);
+        let mut node = TargetNode::new(artifact);
+        node.driver = Some("rc-driver-desktop".to_string());
+        node.detect = Grade::O;
+        node.profile = vec!["macos-bundle".to_string()];
+
+        let mut graph = TargetGraph::new(node);
+        let method = Method::new("rc-ingest", env!("CARGO_PKG_VERSION")).with_params(json!({
+            "layer": "L0",
+            "mode": "bundle",
+            "bundle": bundle_uri,
+            "executable": exe_uri,
+            "window": SNIFF_WINDOW,
+        }));
+        graph.claims.push(Claim::new(
+            Domain::Desktop,
+            hash.to_string(),
+            "format",
+            json!({"format": format.as_str(), "by": "bundle-executable"}),
+            Grade::O,
+            vec![hash.clone()],
+            method.clone(),
+            hash.clone(),
+        ));
+        graph.claims.push(Claim::new(
+            Domain::Desktop,
+            hash.to_string(),
+            "target.bundle",
+            json!({
+                "bundle": bundle_uri,
+                "executable": exe_uri,
+                "plist": bundle_info_plist(root).map(|p| p.display().to_string()),
+                "size": size,
+            }),
+            Grade::O,
+            vec![hash.clone()],
+            method,
+            hash,
+        ));
+
+        Ok(graph)
+    }
     /// Returns `false` when the node would exceed the limit or already exists.
     pub fn attach(&self, graph: &mut TargetGraph, parent: &Hash, node: TargetNode) -> bool {
         let Some(parent_depth) = graph.depth_of(parent) else {
@@ -300,6 +351,120 @@ impl Ingest {
 
 pub fn is_url(target: &str) -> bool {
     target.starts_with("http://") || target.starts_with("https://")
+}
+
+/// True when `path` is a directory laid out as a macOS app bundle.
+pub fn is_bundle(path: &Path) -> bool {
+    path.is_dir()
+        && (path.extension().is_some_and(|ext| ext == "app")
+            || path.join("Contents/Info.plist").is_file())
+}
+
+/// The `Info.plist` belonging to a bundle root or bundle executable. The
+/// candidate order matches `rc-driver-desktop`: `Contents/Info.plist`, the
+/// binary's sibling plist, `../Info.plist` for a `MacOS` parent, then any
+/// enclosing `*.app`.
+pub fn bundle_info_plist(path: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if path.is_dir() {
+        candidates.push(path.join("Contents/Info.plist"));
+    }
+    if let Some(parent) = path.parent() {
+        if parent.file_name().is_some_and(|name| name == "MacOS") {
+            candidates.push(parent.join("../Info.plist"));
+        } else {
+            candidates.push(parent.join("Info.plist"));
+        }
+    }
+    for ancestor in path.ancestors() {
+        if ancestor.extension().is_some_and(|ext| ext == "app") {
+            candidates.push(ancestor.join("Contents/Info.plist"));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .map(|candidate| fs::canonicalize(&candidate).unwrap_or(candidate))
+}
+
+/// The executable a bundle's root node should point at: the plist's
+/// `CFBundleExecutable` when the plist is XML and readable, else the single
+/// regular file under `Contents/MacOS`.
+fn bundle_executable(root: &Path) -> Result<PathBuf, IngestError> {
+    let macos = root.join("Contents/MacOS");
+    let declared = bundle_info_plist(root)
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| xml_string_field(&bytes, "CFBundleExecutable"));
+    if let Some(name) = declared {
+        let candidate = macos.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(&macos)
+        .map_err(|e| io_error(&macos, e))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    entries.sort();
+    if entries.len() == 1 {
+        return Ok(entries.remove(0));
+    }
+    entries
+        .into_iter()
+        .find(|path| has_macho_magic(path))
+        .ok_or_else(|| IngestError::Unsupported(format!("no executable in {}", macos.display())))
+}
+
+fn has_macho_magic(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_ok()
+        && matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+        )
+}
+
+/// Read the first `<string>` after `<key>$key</key>` in an XML plist. Binary
+/// plists and unexpected layouts return `None`.
+fn xml_string_field(bytes: &[u8], key: &str) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let anchor = format!("<key>{key}</key>");
+    let rest = &text[text.find(&anchor)? + anchor.len()..];
+    let start = rest.find("<string>")? + "<string>".len();
+    let end = rest[start..].find("</string>")? + start;
+    Some(rest[start..end].trim().to_string())
+}
+
+/// Hash, size, and the L1 sniff window for one regular file.
+fn inspect_file(path: &Path) -> Result<(Hash, u64, Vec<u8>), IngestError> {
+    let mut file = File::open(path).map_err(|e| io_error(path, e))?;
+    let size = file.metadata().map_err(|e| io_error(path, e))?.len();
+
+    let mut window = vec![0u8; SNIFF_WINDOW];
+    let mut filled = 0;
+    while filled < SNIFF_WINDOW {
+        match file.read(&mut window[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_error(path, e)),
+        }
+    }
+    window.truncate(filled);
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| io_error(path, e))?;
+    let hash = Hash::of_reader(&mut file).map_err(|e| io_error(path, e))?;
+    Ok((hash, size, window))
 }
 
 /// Magic-byte sniff, in the documented order.
@@ -416,6 +581,82 @@ mod tests {
         assert!(!fingerprints.is_empty());
         assert!(fingerprints.iter().all(|c| c.grade == Grade::D));
         assert!(fingerprints.iter().all(|c| !c.evidence.is_empty()));
+    }
+
+    #[test]
+    fn app_bundle_classifies_as_desktop_bundle() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "rc-ingest-bundle-{}-{stamp}.app",
+            std::process::id()
+        ));
+        let macos = root.join("Contents/MacOS");
+        fs::create_dir_all(&macos).expect("macos dir");
+        let executable = macos.join("Fixture");
+        fs::copy(std::env::current_exe().expect("current exe"), &executable).expect("copy exe");
+        fs::write(
+            root.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Fixture</string>
+<key>CFBundleIdentifier</key><string>com.example.fixture</string>
+</dict></plist>"#,
+        )
+        .expect("write plist");
+
+        let graph = Ingest::default()
+            .classify(root.to_str().expect("utf8 path"))
+            .expect("classify bundle");
+        assert_eq!(graph.nodes.len(), 1);
+        let node = &graph.nodes[0];
+        assert_eq!(node.driver.as_deref(), Some("rc-driver-desktop"));
+        assert_eq!(node.artifact.format, Format::MachO);
+        assert_eq!(
+            node.artifact.size,
+            fs::metadata(&executable).expect("exe metadata").len()
+        );
+        assert!(
+            node.artifact.uri.ends_with("Contents/MacOS/Fixture"),
+            "root node should point at the bundle executable: {}",
+            node.artifact.uri
+        );
+        let bundle = graph
+            .claims
+            .iter()
+            .find(|claim| claim.predicate == "target.bundle")
+            .expect("target.bundle claim");
+        assert_eq!(bundle.grade, Grade::O);
+        assert!(
+            bundle.value["bundle"]
+                .as_str()
+                .expect("bundle root")
+                .ends_with(".app")
+        );
+        assert_eq!(
+            bundle_info_plist(&executable),
+            Some(fs::canonicalize(root.join("Contents/Info.plist")).expect("canonical plist"))
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn plain_directory_is_rejected_not_opened() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root =
+            std::env::temp_dir().join(format!("rc-ingest-dir-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&root).expect("temp dir");
+
+        let error = Ingest::default()
+            .classify(root.to_str().expect("utf8 path"))
+            .expect_err("plain directory is unsupported");
+        assert!(error.to_string().contains("directory"));
+
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

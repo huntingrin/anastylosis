@@ -96,6 +96,15 @@ enum LedgerCommand {
         /// Directory containing evidence.jsonl.
         dir: PathBuf,
     },
+    /// Compare two run directories by claim identity.
+    ///
+    /// Exits 0 when identical, 1 when they differ, 2 on error.
+    Diff {
+        /// Baseline run directory.
+        dir_a: PathBuf,
+        /// Comparison run directory.
+        dir_b: PathBuf,
+    },
 }
 
 /// CLI-side value parser; the shared enum lives in `rc-core`.
@@ -168,6 +177,7 @@ fn execute() -> Result<i32> {
         Command::Mcp => mcp(),
         Command::Ledger { command } => match command {
             LedgerCommand::Show { dir } => ledger_show(&dir),
+            LedgerCommand::Diff { dir_a, dir_b } => ledger_diff(&dir_a, &dir_b),
         },
         Command::Gate {
             dir,
@@ -187,7 +197,12 @@ fn probe(target: &str) -> Result<i32> {
     outln!(
         "Artifact   {}   {}   {}",
         display_name(target),
-        human_size(node.artifact.size),
+        if is_url(target) {
+            // A URL is probed by plan only; its body is not fetched here.
+            "URL (not fetched)".to_string()
+        } else {
+            human_size(node.artifact.size)
+        },
         node.artifact.hash
     );
 
@@ -224,9 +239,8 @@ fn probe(target: &str) -> Result<i32> {
     );
 
     outln!(
-        "Plan       {} probes · est. ${:.2} · ~{} min",
+        "Plan       {} probes · ~{} min · model calls: none",
         outcome.plan.probes,
-        outcome.plan.est_usd,
         outcome.plan.est_minutes
     );
 
@@ -313,6 +327,76 @@ fn ledger_show(dir: &Path) -> Result<i32> {
         outln!("no claims in {}", path.display());
     }
     Ok(0)
+}
+
+/// Keep one `ledger diff` line readable: canonical values can be long JSON.
+fn compact_value(value: &str) -> String {
+    const LIMIT: usize = 60;
+    if value.chars().count() <= LIMIT {
+        value.to_string()
+    } else {
+        let head: String = value.chars().take(LIMIT).collect();
+        format!("{head}…")
+    }
+}
+
+/// diff(1)-style exits: 0 identical, 1 differences, 2 error.
+fn ledger_diff(a_dir: &Path, b_dir: &Path) -> Result<i32> {
+    let load = |dir: &Path| {
+        let path = dir.join("evidence.jsonl");
+        Ledger::load(&path).with_context(|| format!("failed to load {}", path.display()))
+    };
+    let (a, b) = match (load(a_dir), load(b_dir)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(error), _) | (_, Err(error)) => {
+            eprintln!("rc: {error:#}");
+            return Ok(2);
+        }
+    };
+
+    let diff = a.diff(&b);
+    for claim in &diff.added {
+        outln!(
+            "added     {}  {}  subject={}",
+            claim.id,
+            claim.predicate,
+            claim.subject
+        );
+    }
+    for claim in &diff.removed {
+        outln!(
+            "removed   {}  {}  subject={}",
+            claim.id,
+            claim.predicate,
+            claim.subject
+        );
+    }
+    for claim in &diff.changed {
+        // The id is content-derived, so it only differs when the change altered
+        // the claim's identity; a grade/value edit keeps the stale id.
+        let id = if claim.before == claim.after {
+            claim.before.clone()
+        } else {
+            format!("[{} -> {}]", claim.before, claim.after)
+        };
+        outln!(
+            "changed   subject={}  {}  {}->{}  {} -> {}  {}",
+            claim.subject,
+            claim.predicate,
+            claim.before_grade,
+            claim.after_grade,
+            compact_value(&claim.before_value),
+            compact_value(&claim.after_value),
+            id
+        );
+    }
+
+    if diff.is_empty() {
+        outln!("ledgers are identical");
+        Ok(0)
+    } else {
+        Ok(1)
+    }
 }
 
 fn gate(dir: &Path, level: LevelArg, allow_exec: bool) -> Result<i32> {

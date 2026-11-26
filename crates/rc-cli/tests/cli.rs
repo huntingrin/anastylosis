@@ -2,9 +2,11 @@
 //! `std::process::Command` against the binary cargo built for us.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn rc() -> Command {
@@ -46,6 +48,8 @@ fn probe_elf_exits_zero_and_reports_elf() {
     assert!(stdout.contains("unity"), "stdout: {stdout}");
     assert!(stdout.contains("rc-driver-mock"), "stdout: {stdout}");
     assert!(stdout.contains("Plan"), "stdout: {stdout}");
+    assert!(stdout.contains("model calls: none"), "stdout: {stdout}");
+    assert!(!stdout.contains("est. $"), "stdout: {stdout}");
 }
 
 #[test]
@@ -89,6 +93,100 @@ fn probe_url_plans_the_web_driver() {
         "{stdout}"
     );
     assert!(stdout.contains("Plan       2 probes"), "{stdout}");
+}
+
+#[test]
+fn probe_url_reports_not_fetched_instead_of_zero_bytes() {
+    let output = rc()
+        .arg("probe")
+        .arg("https://example.com/game")
+        .output()
+        .expect("run rc probe");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("URL (not fetched)"), "{stdout}");
+    assert!(
+        !stdout.contains("0 B"),
+        "URL probe must not print a byte size: {stdout}"
+    );
+}
+
+fn spawn_web() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request_line = String::new();
+            let _ = reader.read_line(&mut request_line);
+            loop {
+                let mut header = String::new();
+                match reader.read_line(&mut header) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if header == "\r\n" || header == "\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("/")
+                .to_string();
+            let (status, body) = if matches!(path.as_str(), "/" | "/index.html") {
+                (
+                    200,
+                    "<!doctype html><html><head><title>CLI page</title></head><body><h1>CLI</h1></body></html>",
+                )
+            } else {
+                (404, "not found")
+            };
+            let reason = if status == 200 { "OK" } else { "Not Found" };
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+        }
+    });
+    port
+}
+
+#[test]
+fn gate_l4_url_run_passes_g2_and_fails_behavior_cases() {
+    let port = spawn_web();
+    let out = temp_dir("gate-l4-url");
+    let run = rc()
+        .arg("run")
+        .arg(format!("http://127.0.0.1:{port}/"))
+        .args(["--level", "L2", "--yes", "--out"])
+        .arg(&out)
+        .output()
+        .expect("rc run");
+    assert!(
+        run.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let gate = rc()
+        .args(["gate", "--level", "L4", "--allow-exec"])
+        .arg(&out)
+        .output()
+        .expect("rc gate");
+    assert_eq!(gate.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&gate.stdout);
+    assert!(
+        stdout.contains("PASS  G2.evidence-resolves"),
+        "G2 must resolve from stored artifacts: {stdout}"
+    );
+    assert!(
+        stdout.contains("FAIL  G4.behavioral-cases"),
+        "G4 is the expected later failure: {stdout}"
+    );
+
+    fs::remove_dir_all(&out).ok();
 }
 
 #[test]
@@ -354,6 +452,124 @@ fn run_native_l4_with_allow_exec_records_smoke_case() {
     assert!(gate.contains("\"passed\": true"), "gate: {gate}");
 
     fs::remove_dir_all(&out).ok();
+}
+
+#[test]
+fn ledger_diff_exit_codes_follow_diff1() {
+    let out_a = temp_dir("ledger-diff-a");
+    let out_b = temp_dir("ledger-diff-b");
+    for out in [&out_a, &out_b] {
+        let output = rc()
+            .arg("run")
+            .arg(fixture("sample.elf"))
+            .args(["--level", "L2", "--yes", "--out"])
+            .arg(out)
+            .output()
+            .expect("rc run");
+        assert!(
+            output.status.success(),
+            "run failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let same = rc()
+        .args(["ledger", "diff"])
+        .arg(&out_a)
+        .arg(&out_b)
+        .output()
+        .expect("rc ledger diff");
+    assert_eq!(
+        same.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&same.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&same.stdout).contains("ledgers are identical"),
+        "stdout: {}",
+        String::from_utf8_lossy(&same.stdout)
+    );
+
+    // Change the identity of exactly one claim in the comparison run.
+    let path = out_b.join("evidence.jsonl");
+    let text = fs::read_to_string(&path).expect("evidence");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut claim: serde_json::Value = serde_json::from_str(&lines[0]).expect("claim must be json");
+    claim["id"] = serde_json::json!("c-mutated");
+    lines[0] = claim.to_string();
+    fs::write(&path, format!("{}\n", lines.join("\n"))).expect("rewrite evidence");
+
+    let different = rc()
+        .args(["ledger", "diff"])
+        .arg(&out_a)
+        .arg(&out_b)
+        .output()
+        .expect("rc ledger diff");
+    assert_eq!(
+        different.status.code(),
+        Some(1),
+        "stdout: {}",
+        String::from_utf8_lossy(&different.stdout)
+    );
+    let stdout = String::from_utf8_lossy(&different.stdout);
+    assert!(stdout.contains("changed"), "stdout: {stdout}");
+    assert!(stdout.contains("c-mutated"), "stdout: {stdout}");
+
+    // A value-only edit keeps the stale id, so the line must show both values.
+    let mut claim: serde_json::Value = serde_json::from_str(&lines[1]).expect("claim must be json");
+    let subject = claim["subject"].as_str().expect("subject");
+    let predicate = claim["predicate"].as_str().expect("predicate");
+    let needle = format!("subject={subject}  {predicate}");
+    let before_value = claim["value"].to_string();
+    let before_head: String = before_value.chars().take(40).collect();
+    claim["value"] = serde_json::json!({"mutated": true});
+    lines[1] = claim.to_string();
+    fs::write(&path, format!("{}\n", lines.join("\n"))).expect("rewrite evidence");
+
+    let value_diff = rc()
+        .args(["ledger", "diff"])
+        .arg(&out_a)
+        .arg(&out_b)
+        .output()
+        .expect("rc ledger diff");
+    assert_eq!(
+        value_diff.status.code(),
+        Some(1),
+        "stdout: {}",
+        String::from_utf8_lossy(&value_diff.stdout)
+    );
+    let stdout = String::from_utf8_lossy(&value_diff.stdout);
+    let changed_line = stdout
+        .lines()
+        .find(|line| line.starts_with("changed") && line.contains(&needle))
+        .unwrap_or_else(|| panic!("no changed line for {needle}: {stdout}"));
+    assert!(
+        changed_line.contains(&before_head),
+        "changed line must show the old value: {changed_line}"
+    );
+    assert!(
+        changed_line.contains("{\"mutated\":true}"),
+        "changed line must show the new value: {changed_line}"
+    );
+
+    // A missing directory is a diff(1) error, not a "differences" result.
+    let missing = out_a.join("does-not-exist");
+    let errored = rc()
+        .args(["ledger", "diff"])
+        .arg(&missing)
+        .arg(&out_b)
+        .output()
+        .expect("rc ledger diff");
+    assert_eq!(errored.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&errored.stderr).contains("failed to load"),
+        "stderr: {}",
+        String::from_utf8_lossy(&errored.stderr)
+    );
+
+    fs::remove_dir_all(&out_a).ok();
+    fs::remove_dir_all(&out_b).ok();
 }
 
 #[test]

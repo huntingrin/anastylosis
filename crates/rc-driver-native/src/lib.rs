@@ -462,12 +462,10 @@ fn pe_entry_offset(pe: &goblin::pe::PE<'_>, rva: u32) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 fn probe_fat(artifact: &Artifact, bytes: &[u8], multi: &goblin::mach::MultiArch<'_>) -> Vec<Claim> {
-    for entry in multi {
-        match entry {
-            Ok(goblin::mach::SingleArch::MachO(macho)) => {
-                return probe_macho(artifact, bytes, &macho);
-            }
-            Ok(goblin::mach::SingleArch::Archive(_)) => {}
+    let mut arches = Vec::with_capacity(multi.narches);
+    for arch in multi.iter_arches() {
+        match arch {
+            Ok(arch) => arches.push(arch),
             Err(err) => {
                 return vec![error_claim(
                     artifact,
@@ -476,13 +474,93 @@ fn probe_fat(artifact: &Artifact, bytes: &[u8], multi: &goblin::mach::MultiArch<
             }
         }
     }
-    vec![error_claim(
+
+    // Each slice keeps its container index so the primary Mach-O can be
+    // re-parsed, plus a stable arch label for reporting and ranking.
+    let mut slices: Vec<(usize, &'static str, goblin::mach::fat::FatArch)> = arches
+        .into_iter()
+        .enumerate()
+        .map(|(index, arch)| (index, macho_slice_arch(arch.cputype, arch.cpusubtype), arch))
+        .collect();
+    // Deterministic output order: arch label, subtype, then file offset. The
+    // container order varies between toolchain versions for the same sources.
+    slices.sort_by(|a, b| {
+        a.1.cmp(b.1)
+            .then(a.2.cpusubtype.cmp(&b.2.cpusubtype))
+            .then(a.2.offset.cmp(&b.2.offset))
+    });
+
+    let universal = observed(
+        artifact,
+        "binary.universal",
+        json!({
+            "count": slices.len(),
+            "slices": slices
+                .iter()
+                .map(|(_, arch, header)| json!({
+                    "arch": arch,
+                    "cpusubtype": header.cpusubtype(),
+                    "bits": if header.is_64() { 64 } else { 32 },
+                    "offset": header.offset,
+                    "size": header.size,
+                }))
+                .collect::<Vec<_>>(),
+        }),
+    );
+    let mut claims = vec![universal];
+
+    // Scalar `binary.*` claims describe one deterministic primary slice:
+    // arm64e, then arm64, then x86_64, otherwise the first slice in order.
+    let mut order: Vec<usize> = (0..slices.len()).collect();
+    order.sort_by_key(|index| slice_rank(slices[*index].1));
+    for index in order {
+        if let Ok(goblin::mach::SingleArch::MachO(macho)) = multi.get(slices[index].0) {
+            let slice = slices[index].2.slice(bytes);
+            claims.append(&mut probe_macho_slice(artifact, bytes, slice, &macho));
+            return claims;
+        }
+    }
+
+    claims.push(error_claim(
         artifact,
         "fat mach-o contains no supported architecture",
-    )]
+    ));
+    claims
+}
+
+/// Arch label for a fat slice. arm64e shares `CPU_TYPE_ARM64` with arm64 but
+/// is reported distinctly so the slice list is unambiguous.
+fn macho_slice_arch(cputype: u32, cpusubtype: u32) -> &'static str {
+    use goblin::mach::constants::cputype::*;
+    if cputype == CPU_TYPE_ARM64 && cpusubtype & !CPU_SUBTYPE_MASK == CPU_SUBTYPE_ARM64_E {
+        "arm64e"
+    } else {
+        macho_arch(cputype)
+    }
+}
+
+/// Primary-slice preference; lower wins.
+fn slice_rank(arch: &str) -> u8 {
+    match arch {
+        "arm64e" => 0,
+        "aarch64" => 1,
+        "x86_64" => 2,
+        _ => 3,
+    }
 }
 
 fn probe_macho(artifact: &Artifact, bytes: &[u8], macho: &goblin::mach::MachO<'_>) -> Vec<Claim> {
+    probe_macho_slice(artifact, bytes, bytes, macho)
+}
+
+/// `container` is the artifact as read (strings, file size); `slice` is the
+/// bytes of `macho` itself (entry offsets, disassembly).
+fn probe_macho_slice(
+    artifact: &Artifact,
+    container: &[u8],
+    slice: &[u8],
+    macho: &goblin::mach::MachO<'_>,
+) -> Vec<Claim> {
     let mut obs = Observed::new("macho");
     obs.arch = macho_arch(macho.header.cputype);
     obs.bits = if macho.is_64 { 64 } else { 32 };
@@ -540,7 +618,7 @@ fn probe_macho(artifact: &Artifact, bytes: &[u8], macho: &goblin::mach::MachO<'_
         obs.entry_offset = macho_entry_offset(macho, macho.entry);
     }
 
-    emit_native(artifact, bytes, obs)
+    emit_native_with(artifact, container, slice, obs)
 }
 
 fn macho_arch(cputype: u32) -> &'static str {
@@ -585,7 +663,19 @@ fn macho_entry_offset(macho: &goblin::mach::MachO<'_>, entry: u64) -> Option<usi
 // ---------------------------------------------------------------------------
 
 fn emit_native(artifact: &Artifact, bytes: &[u8], obs: Observed) -> Vec<Claim> {
-    let scan = scan_strings(bytes);
+    emit_native_with(artifact, bytes, bytes, obs)
+}
+
+/// `container` is the artifact as read; `code` is the region that
+/// `obs.entry_offset` is relative to (the same bytes unless the container is
+/// a fat Mach-O).
+fn emit_native_with(
+    artifact: &Artifact,
+    container: &[u8],
+    code: &[u8],
+    obs: Observed,
+) -> Vec<Claim> {
+    let scan = scan_strings(container);
     let mut extra_names: Vec<&str> = obs
         .libs
         .iter()
@@ -670,7 +760,7 @@ fn emit_native(artifact: &Artifact, bytes: &[u8], obs: Observed) -> Vec<Claim> {
     claims.push(observed(
         artifact,
         "binary.file_size",
-        json!({ "bytes": bytes.len() }),
+        json!({ "bytes": container.len() }),
     ));
 
     let primary = LANG_PRIORITY
@@ -703,7 +793,7 @@ fn emit_native(artifact: &Artifact, bytes: &[u8], obs: Observed) -> Vec<Claim> {
     if obs.arch == "x86" || obs.arch == "x86_64" {
         let bits = if obs.arch == "x86_64" { 64 } else { 32 };
         if let Some(offset) = obs.entry_offset {
-            let histogram = disassemble(bytes, offset, obs.entry_va, bits);
+            let histogram = disassemble(code, offset, obs.entry_va, bits);
             if !histogram.is_empty() {
                 claims.push(derived(artifact, "disasm.mnemonics", json!(histogram)));
             }
@@ -994,6 +1084,59 @@ mod tests {
         let first: Vec<&str> = claims.iter().map(|c| c.id.as_str()).collect();
         let second: Vec<&str> = rerun.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(first, second, "claim ids must be deterministic");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn fat_binary_reports_every_slice() {
+        let path = Path::new("/bin/ls");
+        let bytes = std::fs::read(path).expect("read /bin/ls");
+        let expected = match goblin::Object::parse(&bytes) {
+            Ok(goblin::Object::Mach(goblin::mach::Mach::Fat(multi))) => multi.narches,
+            // Thin host binary: the thin Mach-O tests below still apply.
+            _ => return,
+        };
+        assert!(expected >= 2, "/bin/ls should be universal, got {expected}");
+
+        let artifact = artifact_for(path, Format::MachO);
+        let claims = NativeDriver.probe(&artifact);
+        let universal = claim(&claims, "binary.universal");
+        assert_eq!(universal.grade, Grade::O);
+        assert_eq!(universal.value["count"], expected);
+
+        let slices = universal.value["slices"].as_array().expect("slices array");
+        assert_eq!(slices.len(), expected);
+        let arches: Vec<&str> = slices
+            .iter()
+            .map(|slice| slice["arch"].as_str().expect("slice arch"))
+            .collect();
+        let mut sorted = arches.clone();
+        sorted.sort_unstable();
+        assert_eq!(arches, sorted, "slices must be in deterministic arch order");
+
+        for slice in slices {
+            assert!(slice["bits"].as_u64().is_some(), "{slice}");
+            assert!(slice["offset"].as_u64().is_some(), "{slice}");
+            assert!(slice["size"].as_u64().unwrap_or(0) > 0, "{slice}");
+        }
+
+        // Scalar `binary.*` claims describe exactly one primary slice.
+        assert_eq!(
+            claims
+                .iter()
+                .filter(|c| c.predicate == "binary.arch")
+                .count(),
+            1
+        );
+        if arches.contains(&"arm64e") {
+            assert_eq!(claim(&claims, "binary.arch").value["arch"], "aarch64");
+        }
+
+        let rerun = NativeDriver.probe(&artifact);
+        let ids: Vec<&str> = claims.iter().map(|c| c.id.as_str()).collect();
+        let rerun_ids: Vec<&str> = rerun.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, rerun_ids, "claim ids must be deterministic");
+        assert_eq!(claim(&rerun, "binary.universal").value, universal.value);
     }
 
     #[test]

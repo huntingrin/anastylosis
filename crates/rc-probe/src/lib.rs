@@ -7,21 +7,62 @@ use rc_core::{Artifact, Claim};
 use rc_ingest::TargetGraph;
 use std::collections::HashSet;
 use std::fmt;
+use std::path::PathBuf;
 
-/// Cost/time estimate per probe. Deliberately boring; M0 has no real costs.
-const USD_PER_PROBE: f64 = 0.02;
 const MINUTES_PER_PROBE: u32 = 1;
+
+/// Construction-time configuration handed to drivers through the registry.
+///
+/// `allow_exec` is the single switch that lets a driver spawn a helper
+/// process; `out_dir` lets a driver record per-run side data (e.g. model
+/// calls) under the run directory. Probes use the default: no exec, no out
+/// dir.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriverConfig {
+    pub allow_exec: bool,
+    pub out_dir: Option<PathBuf>,
+}
 
 pub trait Driver {
     fn id(&self) -> &'static str;
     fn accepts(&self, artifact: &Artifact) -> bool;
     fn probe(&self, artifact: &Artifact) -> Vec<Claim>;
+
+    /// Probe plus any sub-resources resolved during the same pass.
+    ///
+    /// The driver that fetched the bytes owns them; the engine owns storage,
+    /// graph wiring and dispatch of the child artifact to accepting drivers.
+    /// Drivers that resolve nothing keep the default, so `probe` stays the
+    /// only required method.
+    fn probe_report(&self, artifact: &Artifact) -> ProbeReport {
+        ProbeReport {
+            claims: self.probe(artifact),
+            sub_resources: Vec::new(),
+        }
+    }
 }
 
-/// Installed drivers, in registration order.
+/// A referenced artifact discovered while probing. `url` is the resolved
+/// absolute URL the bytes came from; `bytes` are the bounded body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubResource {
+    pub relation: String,
+    pub url: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Claims plus the referenced sub-resources from one probe pass.
+#[derive(Debug, Default, Clone)]
+pub struct ProbeReport {
+    pub claims: Vec<Claim>,
+    pub sub_resources: Vec<SubResource>,
+}
+
+/// Installed drivers, in registration order, plus their configuration.
 #[derive(Default)]
 pub struct Registry {
     drivers: Vec<Box<dyn Driver>>,
+    config: DriverConfig,
 }
 
 impl Registry {
@@ -29,9 +70,22 @@ impl Registry {
         Self::default()
     }
 
-    /// Adopt an already-built driver vector (the engine's `registry()`).
+    /// Adopt an already-built driver vector with the default configuration.
     pub fn from_drivers(drivers: Vec<Box<dyn Driver>>) -> Self {
-        Self { drivers }
+        Self {
+            drivers,
+            config: DriverConfig::default(),
+        }
+    }
+
+    /// Adopt an already-built driver vector and its construction config.
+    pub fn from_drivers_with_config(drivers: Vec<Box<dyn Driver>>, config: DriverConfig) -> Self {
+        Self { drivers, config }
+    }
+
+    /// The configuration the drivers were constructed with.
+    pub fn config(&self) -> &DriverConfig {
+        &self.config
     }
 
     pub fn into_drivers(self) -> Vec<Box<dyn Driver>> {
@@ -91,7 +145,6 @@ impl fmt::Debug for Registry {
 pub struct ProbePlan {
     pub drivers: Vec<String>,
     pub probes: usize,
-    pub est_usd: f64,
     pub est_minutes: u32,
     /// Why something will not be probed, e.g. a driver that is not installed.
     pub notes: Vec<String>,
@@ -136,7 +189,6 @@ pub fn plan(graph: &TargetGraph, registry: &Registry) -> ProbePlan {
     ProbePlan {
         drivers,
         probes,
-        est_usd: (probes as f64 * USD_PER_PROBE * 100.0).round() / 100.0,
         est_minutes: probes as u32 * MINUTES_PER_PROBE,
         notes,
     }
@@ -216,7 +268,6 @@ mod tests {
         let plan = plan(&graph, &registry);
         assert_eq!(plan.drivers, vec!["always".to_string()]);
         assert_eq!(plan.probes, 1);
-        assert!((plan.est_usd - 0.02).abs() < f64::EPSILON);
         assert_eq!(plan.est_minutes, 1);
         assert!(plan.notes.is_empty());
         assert_eq!(collect(&graph, &registry).len(), 1);

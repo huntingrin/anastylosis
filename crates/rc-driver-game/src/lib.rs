@@ -293,8 +293,10 @@ fn scan(artifact: &Artifact) -> Result<Vec<Claim>, String> {
 
     let notable = notable_files(&scan);
     let engine = engine_claim(artifact, &notable, &scan);
+    // Engine signature hits are game evidence, even though they are read out
+    // of the archive directory.
     claims.push(Claim::new(
-        Domain::Unknown,
+        Domain::Game,
         artifact.hash.to_string(),
         "archive.notable_files",
         notable.value,
@@ -566,8 +568,9 @@ fn hash_entry(
 }
 
 fn error_claim(artifact: &Artifact, error: String) -> Claim {
+    // A read/parse failure is forensic, not game evidence: keep it neutral.
     Claim::new(
-        Domain::Game,
+        Domain::Unknown,
         artifact.hash.to_string(),
         "probe.error",
         serde_json::json!({ "error": error }),
@@ -684,6 +687,33 @@ mod tests {
     }
 
     #[test]
+    fn game_evidence_carries_game_domain() {
+        let entries: &[(&str, &[u8])] = &[
+            ("lib/arm64-v8a/libunity.so", b"\x7fELF fake unity runtime"),
+            (
+                "assets/bin/Data/globalgamemanagers",
+                b"unity serialized managers",
+            ),
+        ];
+        let bytes = build_zip(entries);
+        let (_file, claims) = claims_for(&bytes, Format::Apk);
+        let domain = |predicate: &str| {
+            claims
+                .iter()
+                .find(|c| c.predicate == predicate)
+                .unwrap_or_else(|| panic!("missing {predicate}"))
+                .domain
+        };
+        assert_eq!(domain("game.engine"), Domain::Game);
+        assert_eq!(domain("game.asset_inventory"), Domain::Game);
+        // Engine signatures are game evidence even though they are listed as
+        // archive entries.
+        assert_eq!(domain("archive.notable_files"), Domain::Game);
+        // A plain container fact stays neutral.
+        assert_eq!(domain("archive.entries"), Domain::Unknown);
+    }
+
+    #[test]
     fn unrelated_zip_is_unknown_and_does_not_panic() {
         let bytes = build_zip(&[
             ("notes/readme.txt", b"hello"),
@@ -705,6 +735,7 @@ mod tests {
         assert_eq!(claims.len(), 1, "only an error claim: {claims:?}");
         assert_eq!(claims[0].predicate, "probe.error");
         assert_eq!(claims[0].grade, Grade::I);
+        assert_eq!(claims[0].domain, Domain::Unknown);
         assert!(claims[0].value["error"].as_str().is_some());
     }
 

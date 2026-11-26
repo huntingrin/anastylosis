@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 /// Predicates this driver can emit.
 pub const PREDICATE_MACHO: &str = "app.macho";
+pub const PREDICATE_MACHO_UNIVERSAL: &str = "app.macho.universal";
 pub const PREDICATE_DYLIBS: &str = "app.dylibs";
 pub const PREDICATE_SECTIONS: &str = "app.sections";
 pub const PREDICATE_OBJC: &str = "app.objc";
@@ -59,8 +60,8 @@ impl Driver for DesktopDriver {
             }
         };
 
-        let macho = match parse_macho(&bytes) {
-            Ok(macho) => macho,
+        let (macho, universal) = match parse_macho(&bytes) {
+            Ok(parsed) => parsed,
             Err(message) => {
                 return vec![inferred(
                     artifact,
@@ -74,6 +75,26 @@ impl Driver for DesktopDriver {
         let mut claims = Vec::new();
         let observed_here = || vec![artifact.hash.clone()];
 
+        let is_universal = universal.is_some();
+        if let Some(value) = universal {
+            claims.push(claim(
+                artifact,
+                &method,
+                PREDICATE_MACHO_UNIVERSAL,
+                value,
+                Grade::O,
+                observed_here(),
+            ));
+        }
+
+        // For a fat container the scalar facts describe the selected primary
+        // slice, using rc-driver-native's labels (`aarch64`); thin binaries
+        // keep their historical labels.
+        let arch = if is_universal {
+            native_arch_name(macho.header.cputype)
+        } else {
+            arch_name(macho.header.cputype)
+        };
         let file_type = file_type_name(macho.header.filetype);
         let (min_os, sdk) = build_versions(&macho);
         let code_signed = macho
@@ -88,7 +109,7 @@ impl Driver for DesktopDriver {
             PREDICATE_MACHO,
             json!({
                 "format": "macho",
-                "arch": arch_name(macho.header.cputype),
+                "arch": arch,
                 "bits": if macho.is_64 { 64 } else { 32 },
                 "file_type": file_type,
                 "min_os": min_os,
@@ -347,33 +368,152 @@ enum SiblingPlist {
 }
 
 fn read_sibling_plist(uri: &str) -> SiblingPlist {
-    let Some(parent) = Path::new(uri).parent() else {
-        return SiblingPlist::Absent;
-    };
-    let path = parent.join("Info.plist");
-    if !path.is_file() {
-        return SiblingPlist::Absent;
+    let mut unreadable = None;
+    for path in plist_candidates(uri) {
+        if !path.is_file() {
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => return SiblingPlist::Bytes { bytes },
+            Err(err) => {
+                unreadable.get_or_insert((path, err.to_string()));
+            }
+        }
     }
-    match std::fs::read(&path) {
-        Ok(bytes) => SiblingPlist::Bytes { bytes },
-        Err(err) => SiblingPlist::Unreadable {
-            path,
-            message: err.to_string(),
-        },
+    match unreadable {
+        Some((path, message)) => SiblingPlist::Unreadable { path, message },
+        None => SiblingPlist::Absent,
     }
 }
 
-fn parse_macho(bytes: &[u8]) -> Result<MachO<'_>, String> {
+/// Where a bundle's Info.plist may live, most specific first. A real bundle
+/// keeps the binary in `Contents/MacOS/` and the plist in `Contents/`.
+fn plist_candidates(uri: &str) -> Vec<PathBuf> {
+    let path = Path::new(uri);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+
+    if path.is_dir() {
+        push(path.join("Contents/Info.plist"));
+    }
+    if let Some(parent) = path.parent() {
+        if parent.file_name().is_some_and(|name| name == "MacOS") {
+            push(parent.join("../Info.plist"));
+        } else {
+            push(parent.join("Info.plist"));
+        }
+    }
+    for ancestor in path.ancestors() {
+        if ancestor.extension().is_some_and(|ext| ext == "app") {
+            push(ancestor.join("Contents/Info.plist"));
+        }
+    }
+    candidates
+}
+
+/// One architecture slice of a fat Mach-O, in container order.
+#[derive(Debug, Clone, Copy)]
+struct SliceInfo {
+    arch: &'static str,
+    cpusubtype: u32,
+    bits: u8,
+    offset: u32,
+    size: u32,
+}
+
+/// Parse a Mach-O, returning the `MachO` to report on plus, for a fat
+/// container, the slice list. Scalar facts must come from the primary slice,
+/// selected by the same policy as rc-driver-native: arm64e, then arm64/aarch64,
+/// then x86_64, otherwise the first slice in container order.
+fn parse_macho(bytes: &[u8]) -> Result<(MachO<'_>, Option<Value>), String> {
     match Mach::parse(bytes) {
-        Ok(Mach::Binary(macho)) => Ok(macho),
-        Ok(Mach::Fat(multi)) => match multi.get(0) {
-            Ok(SingleArch::MachO(macho)) => Ok(macho),
-            Ok(SingleArch::Archive(_)) => {
-                Err("fat container holds a static archive, not a Mach-O".to_string())
-            }
-            Err(err) => Err(err.to_string()),
-        },
+        Ok(Mach::Binary(macho)) => Ok((macho, None)),
+        Ok(Mach::Fat(multi)) => {
+            let arches = multi
+                .arches()
+                .map_err(|err| format!("fat mach-o parse failed: {err}"))?;
+            let slices: Vec<SliceInfo> = arches
+                .iter()
+                .map(|arch| SliceInfo {
+                    arch: slice_arch(arch.cputype, arch.cpusubtype),
+                    cpusubtype: arch.cpusubtype(),
+                    bits: if arch.is_64() { 64 } else { 32 },
+                    offset: arch.offset,
+                    size: arch.size,
+                })
+                .collect();
+            let index = select_primary(&slices)
+                .ok_or_else(|| "fat mach-o contains no slices".to_string())?;
+            let macho = match multi.get(index) {
+                Ok(SingleArch::MachO(macho)) => macho,
+                Ok(SingleArch::Archive(_)) => {
+                    return Err("fat container holds a static archive, not a Mach-O".to_string());
+                }
+                Err(err) => return Err(err.to_string()),
+            };
+            let universal = json!({
+                "count": slices.len(),
+                "primary": slices[index].arch,
+                "slices": slices
+                    .iter()
+                    .map(|slice| json!({
+                        "arch": slice.arch,
+                        "cpusubtype": slice.cpusubtype,
+                        "bits": slice.bits,
+                        "offset": slice.offset,
+                        "size": slice.size,
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+            Ok((macho, Some(universal)))
+        }
         Err(err) => Err(err.to_string()),
+    }
+}
+
+/// Primary-slice index for a fat container. Ties (including unknown archs)
+/// resolve to the first slice in container order, so the result is stable.
+fn select_primary(slices: &[SliceInfo]) -> Option<usize> {
+    slices
+        .iter()
+        .enumerate()
+        .min_by_key(|(index, slice)| (slice_rank(slice.arch), *index))
+        .map(|(index, _)| index)
+}
+
+/// Primary-slice preference; lower wins. Mirrors rc-driver-native.
+fn slice_rank(arch: &str) -> u8 {
+    match arch {
+        "arm64e" => 0,
+        "aarch64" => 1,
+        "x86_64" => 2,
+        _ => 3,
+    }
+}
+
+/// Native-compatible arch label for a fat slice: arm64e is distinct from
+/// arm64, and arm64 is reported as `aarch64` like rc-driver-native.
+fn slice_arch(cputype: u32, cpusubtype: u32) -> &'static str {
+    use goblin::mach::constants::cputype::*;
+    if cputype == CPU_TYPE_ARM64 && cpusubtype & !CPU_SUBTYPE_MASK == CPU_SUBTYPE_ARM64_E {
+        "arm64e"
+    } else {
+        native_arch_name(cputype)
+    }
+}
+
+/// Scalar arch label as rc-driver-native prints it for a primary slice. The
+/// native driver reports `macho_arch`, so an arm64e slice is also `aarch64`.
+fn native_arch_name(cputype: u32) -> &'static str {
+    use goblin::mach::constants::cputype::*;
+    if cputype == CPU_TYPE_ARM64 {
+        "aarch64"
+    } else {
+        arch_name(cputype)
     }
 }
 
@@ -540,6 +680,77 @@ mod tests {
     }
 
     #[test]
+    fn primary_slice_follows_native_policy() {
+        fn slice(arch: &'static str) -> SliceInfo {
+            SliceInfo {
+                arch,
+                cpusubtype: 0,
+                bits: 64,
+                offset: 0,
+                size: 0,
+            }
+        }
+        fn selected(arches: &[&'static str]) -> Option<&'static str> {
+            let slices: Vec<SliceInfo> = arches.iter().copied().map(slice).collect();
+            select_primary(&slices).map(|index| slices[index].arch)
+        }
+
+        // arm64e, then aarch64, then x86_64, otherwise the first slice.
+        assert_eq!(selected(&["x86_64", "aarch64", "arm64e"]), Some("arm64e"));
+        assert_eq!(selected(&["x86_64", "aarch64"]), Some("aarch64"));
+        assert_eq!(selected(&["x86_64", "ppc"]), Some("x86_64"));
+        assert_eq!(selected(&["ppc", "i386"]), Some("ppc"));
+        assert_eq!(selected(&[]), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fat_binary_reports_native_primary_arch() {
+        let path = Path::new("/bin/ls");
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(Mach::Fat(multi)) = Mach::parse(&bytes) else {
+            return;
+        };
+        let arches = multi.arches().expect("fat arches");
+        let labels: Vec<&'static str> = arches
+            .iter()
+            .map(|arch| slice_arch(arch.cputype, arch.cpusubtype))
+            .collect();
+        let expected = if labels.contains(&"arm64e") {
+            "arm64e"
+        } else if labels.contains(&"aarch64") {
+            "aarch64"
+        } else if labels.contains(&"x86_64") {
+            "x86_64"
+        } else {
+            labels[0]
+        };
+
+        let claims = DesktopDriver.probe(&artifact_for(path, &bytes));
+        let macho = claims
+            .iter()
+            .find(|c| c.predicate == PREDICATE_MACHO)
+            .expect("app.macho claim");
+        let universal = claims
+            .iter()
+            .find(|c| c.predicate == PREDICATE_MACHO_UNIVERSAL)
+            .expect("app.macho.universal claim");
+        assert_eq!(universal.value["count"], arches.len());
+        assert_eq!(universal.value["primary"], expected);
+
+        // arm64e wins the slice selection, but rc-driver-native's scalar
+        // `binary.arch` labels any arm64 slice `aarch64`; mirror that.
+        let expected_scalar = if expected == "arm64e" {
+            "aarch64"
+        } else {
+            expected
+        };
+        assert_eq!(macho.value["arch"], expected_scalar, "slices: {labels:?}");
+    }
+
+    #[test]
     fn parse_plist_reads_bundle_fields() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("Info.plist");
@@ -646,6 +857,47 @@ mod tests {
             claims
                 .iter()
                 .all(|c| c.predicate != PREDICATE_PLIST_UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn contents_macos_layout_finds_bundle_plist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundle = dir.path().join("Fixture.app");
+        let macos = bundle.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).expect("Contents/MacOS");
+        let target = macos.join("Fixture");
+        std::fs::copy(std::env::current_exe().expect("current exe"), &target).expect("copy exe");
+        std::fs::write(
+            bundle.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.contents</string>
+<key>CFBundleShortVersionString</key><string>2.0</string>
+</dict></plist>"#,
+        )
+        .expect("write plist");
+        let bytes = std::fs::read(&target).expect("read copy");
+
+        let claims = DesktopDriver.probe(&artifact_for(&target, &bytes));
+        let identifier = claims
+            .iter()
+            .find(|c| c.predicate == "bundle.identifier")
+            .expect("bundle.identifier");
+        assert_eq!(identifier.value, "com.example.contents");
+        assert_eq!(identifier.grade, Grade::O);
+        let version = claims
+            .iter()
+            .find(|c| c.predicate == "bundle.version")
+            .expect("bundle.version");
+        assert_eq!(version.value, "2.0");
+        assert_eq!(version.grade, Grade::O);
+        assert!(
+            claims
+                .iter()
+                .all(|c| c.predicate != PREDICATE_PLIST_UNAVAILABLE),
+            "plist exists at Contents/Info.plist: {:?}",
+            claims.iter().map(|c| &c.predicate).collect::<Vec<_>>()
         );
     }
 

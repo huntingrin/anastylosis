@@ -9,9 +9,10 @@ use rc_core::{
     Artifact, ArtifactStore, Case, Claim, Domain, Format, Grade, Hash, Ledger, Level, Method, Spec,
 };
 use rc_gate::{Gate, GateReport};
-use rc_ingest::{Ingest, TargetGraph, is_url};
-use rc_probe::{Driver, ProbePlan, Registry, collect, plan};
+use rc_ingest::{Ingest, TargetGraph, TargetNode, is_url};
+use rc_probe::{Driver, DriverConfig, ProbePlan, Registry, plan};
 use serde_json::json;
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -34,6 +35,8 @@ pub struct RunOutcome {
     pub claims: usize,
     pub gate: GateReport,
     pub warnings: Vec<String>,
+    /// The target graph after driver expansion, including referenced children.
+    pub graph: TargetGraph,
 }
 
 #[derive(Debug)]
@@ -45,11 +48,13 @@ pub struct ProbeOutcome {
 }
 
 /// The six installed drivers: five domains plus the mock reference driver.
-pub fn registry() -> Vec<Box<dyn Driver>> {
+/// Drivers are constructed with `config`, so exec permission and the run out
+/// dir are fixed at registry construction and shared by every driver.
+pub fn registry(config: &DriverConfig) -> Vec<Box<dyn Driver>> {
     vec![
-        rc_driver_web::driver(),
+        rc_driver_web::driver(config),
         rc_driver_native::driver(),
-        rc_driver_media::driver(),
+        rc_driver_media::driver(config),
         rc_driver_game::driver(),
         rc_driver_desktop::driver(),
         Box::new(rc_driver_mock::MockDriver),
@@ -58,7 +63,7 @@ pub fn registry() -> Vec<Box<dyn Driver>> {
 
 /// `(id, accepts, status)` rows for `rc drivers`.
 pub fn driver_status() -> Vec<(String, String, &'static str)> {
-    registry()
+    registry(&DriverConfig::default())
         .iter()
         .map(|driver| {
             (
@@ -82,15 +87,15 @@ fn accepts_label(id: &str) -> &'static str {
     }
 }
 
-fn registry_struct() -> Registry {
-    Registry::from_drivers(registry())
+fn registry_struct(config: &DriverConfig) -> Registry {
+    Registry::from_drivers_with_config(registry(config), config.clone())
 }
 
 pub fn probe(target: &str) -> Result<ProbeOutcome> {
     let graph = Ingest::default()
         .classify(target)
         .with_context(|| format!("failed to classify target {target}"))?;
-    let plan = plan(&graph, &registry_struct());
+    let plan = plan(&graph, &registry_struct(&DriverConfig::default()));
     let counts = Grade::ALL.map(|grade| graph.claims.iter().filter(|c| c.grade == grade).count());
     let drivers = plan.drivers.clone();
     Ok(ProbeOutcome {
@@ -117,21 +122,49 @@ pub fn run(options: &RunOptions) -> Result<RunOutcome> {
         }
     }
 
-    let registry = registry_struct();
+    let driver_config = DriverConfig {
+        allow_exec: options.allow_exec,
+        out_dir: Some(options.out.clone()),
+    };
+    let registry = registry_struct(&driver_config);
     let plan = plan(&graph, &registry);
     fs::create_dir_all(&options.out)
         .with_context(|| format!("failed to create output dir {}", options.out.display()))?;
 
+    let store = ArtifactStore::new(&options.out);
     if !is_url(&options.target) {
-        ArtifactStore::new(&options.out)
-            .put_file(&options.target)
-            .with_context(|| format!("failed to store artifact {}", options.target))?;
+        // A bundle's root node points at its executable, so store that file
+        // rather than the (unreadable) bundle directory.
+        let root_uri = graph
+            .node(&graph.root)
+            .context("target graph is missing its root node")?
+            .artifact
+            .uri
+            .clone();
+        store
+            .put_file(&root_uri)
+            .with_context(|| format!("failed to store artifact {root_uri}"))?;
+        // Plist bytes back `bundle.*` claims, so G2 must be able to resolve
+        // them from `artifacts/`.
+        if let Some(plist) = rc_ingest::bundle_info_plist(std::path::Path::new(&root_uri)) {
+            store
+                .put_file(&plist)
+                .with_context(|| format!("failed to store {}", plist.display()))?;
+        }
     }
 
     let mut ledger = Ledger::new();
     ledger.extend(graph.claims.iter().cloned());
     if options.level.runs_drivers() {
-        ledger.extend(collect(&graph, &registry));
+        // Referenced media becomes a child artifact, so the child drivers must
+        // never be handed exec permission: the bytes were downloaded, not
+        // built by the user.
+        let child_config = DriverConfig {
+            allow_exec: false,
+            out_dir: Some(options.out.clone()),
+        };
+        let child_registry = registry_struct(&child_config);
+        ledger.extend(probe_graph(&mut graph, &registry, &child_registry, &store));
     }
 
     let mut warnings = Vec::new();
@@ -205,7 +238,7 @@ pub fn run(options: &RunOptions) -> Result<RunOutcome> {
     ledger
         .write_jsonl(&evidence_path)
         .with_context(|| format!("failed to write {}", evidence_path.display()))?;
-    fs::write(&spec_path, spec.to_markdown())
+    fs::write(&spec_path, render_spec(&spec, &options.target, &graph))
         .with_context(|| format!("failed to write {}", spec_path.display()))?;
 
     let gate = Gate::g0(&ledger);
@@ -218,7 +251,7 @@ pub fn run(options: &RunOptions) -> Result<RunOutcome> {
 
     fs::write(
         &report_path,
-        render_report(&options.target, &ledger, &gate, &plan),
+        render_report(&options.target, &ledger, &gate, &plan, &graph),
     )
     .with_context(|| format!("failed to write {}", report_path.display()))?;
 
@@ -227,11 +260,135 @@ pub fn run(options: &RunOptions) -> Result<RunOutcome> {
         claims: ledger.len(),
         gate,
         warnings,
+        graph,
     })
 }
 
 fn is_native(format: Format) -> bool {
     matches!(format, Format::Elf | Format::Pe | Format::MachO)
+}
+
+/// Run every accepting driver over every node, then register each referenced
+/// sub-resource as a child artifact: bytes go into the content-addressed
+/// store, the graph gains a `references` edge, and every driver that accepts
+/// the child runs once with a no-exec registry. Children are not expanded
+/// further, so one page cannot turn into a crawl.
+fn probe_graph(
+    graph: &mut TargetGraph,
+    registry: &Registry,
+    child_registry: &Registry,
+    store: &ArtifactStore,
+) -> Vec<Claim> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut claims = Vec::new();
+    let mut children: Vec<(Hash, rc_probe::SubResource)> = Vec::new();
+
+    for node in graph.nodes.clone() {
+        for driver in registry.accepting(&node.artifact) {
+            let report = driver.probe_report(&node.artifact);
+            for claim in report.claims {
+                if seen.insert(claim.id.clone()) {
+                    claims.push(claim);
+                }
+            }
+            for sub_resource in report.sub_resources {
+                children.push((node.artifact.hash.clone(), sub_resource));
+            }
+        }
+    }
+
+    let mut probed: HashSet<Hash> = HashSet::new();
+    let mut referenced: Vec<(Hash, Vec<(String, Hash)>)> = Vec::new();
+
+    for (parent, sub_resource) in children {
+        let hash = match store.put_bytes(&sub_resource.bytes) {
+            Ok(hash) => hash,
+            Err(error) => {
+                claims.push(reference_skipped(
+                    &parent,
+                    &sub_resource.url,
+                    error.to_string(),
+                ));
+                continue;
+            }
+        };
+        let artifact = Artifact::new(
+            hash.clone(),
+            store.path_for(&hash).display().to_string(),
+            sub_resource.bytes.len() as u64,
+            rc_ingest::sniff(&sub_resource.bytes),
+        );
+
+        if graph.node(&hash).is_none() {
+            graph.insert(TargetNode::new(artifact.clone()));
+        }
+        graph.add_edge(parent.clone(), hash.clone(), sub_resource.relation.clone());
+
+        match referenced
+            .iter_mut()
+            .find(|(known_parent, _)| known_parent == &parent)
+        {
+            Some((_, assets)) => {
+                if !assets.iter().any(|(_, known)| known == &hash) {
+                    assets.push((sub_resource.url.clone(), hash.clone()));
+                }
+            }
+            None => referenced.push((parent.clone(), vec![(sub_resource.url, hash.clone())])),
+        }
+
+        if probed.insert(hash.clone()) {
+            for driver in child_registry.accepting(&artifact) {
+                for claim in driver.probe_report(&artifact).claims {
+                    if seen.insert(claim.id.clone()) {
+                        claims.push(claim);
+                    }
+                }
+            }
+        }
+    }
+
+    for (parent, mut assets) in referenced {
+        assets.sort_by(|a, b| a.1.cmp(&b.1));
+        claims.push(references_claim(&parent, &assets));
+    }
+
+    claims
+}
+
+/// One claim per page recording its child edges, so the graph is visible in
+/// `spec.md`/`report.html` and gate-checkable without a new output file.
+fn references_claim(parent: &Hash, assets: &[(String, Hash)]) -> Claim {
+    let evidence = assets.iter().map(|(_, hash)| hash.clone()).collect();
+    Claim::new(
+        Domain::Web,
+        parent.to_string(),
+        "artifact.references",
+        json!({
+            "relation": "references",
+            "assets": assets
+                .iter()
+                .map(|(url, hash)| json!({"url": url, "to": hash}))
+                .collect::<Vec<_>>(),
+        }),
+        Grade::O,
+        evidence,
+        Method::new("rc-engine", env!("CARGO_PKG_VERSION"))
+            .with_params(json!({"source": "driver-subresources"})),
+        parent.clone(),
+    )
+}
+
+fn reference_skipped(parent: &Hash, url: &str, message: String) -> Claim {
+    Claim::new(
+        Domain::Web,
+        parent.to_string(),
+        "artifact.references.skipped",
+        json!({"url": url, "reason": message}),
+        Grade::I,
+        Vec::new(),
+        Method::new("rc-engine", env!("CARGO_PKG_VERSION")),
+        parent.clone(),
+    )
 }
 
 struct SmokeOutcome {
@@ -361,11 +518,33 @@ fn smoke(artifact: &Artifact) -> Result<SmokeOutcome> {
     Ok(SmokeOutcome { claims, case })
 }
 
+/// `spec.md` groups claims by subject, so for a URL target its count is a count
+/// of ledger subjects: the URL locator, the fetched document's content address,
+/// and each downloaded child. `report.html` counts target-graph nodes: the
+/// locator plus the referenced children. Say both, so the two files never
+/// disagree about what "node(s)" means.
+fn render_spec(spec: &Spec, target: &str, graph: &TargetGraph) -> String {
+    let markdown = spec.to_markdown();
+    if !is_url(target) {
+        return markdown;
+    }
+    markdown.replacen(
+        &format!("Projection of {} node(s)", spec.nodes.len()),
+        &format!(
+            "Projection of {} ledger subject(s) over {} node(s)",
+            spec.nodes.len(),
+            graph.nodes.len()
+        ),
+        1,
+    )
+}
+
 fn render_report(
     target: &str,
     ledger: &Ledger,
     gate_report: &GateReport,
     plan: &ProbePlan,
+    graph: &TargetGraph,
 ) -> String {
     let mut html = String::new();
     let status_class = if gate_report.passed { "pass" } else { "fail" };
@@ -465,8 +644,38 @@ footer {{ margin-top: 2rem; color: #6b7385; font-size: 12px; border-top: 1px sol
 </section>
 
 <section>
+<h2>Graph</h2>
+<p>{} node(s), {} edge(s).</p>
+<table>
+<thead><tr><th>from</th><th>relation</th><th>to</th></tr></thead>
+<tbody>
+"#,
+            graph.nodes.len(),
+            graph.edges.len()
+        ),
+    );
+    for edge in &graph.edges {
+        let _ = std::fmt::Write::write_fmt(
+            &mut html,
+            format_args!(
+                "<tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td></tr>\n",
+                esc(edge.from.short(16)),
+                esc(&edge.relation),
+                esc(edge.to.short(16))
+            ),
+        );
+    }
+
+    let _ = std::fmt::Write::write_fmt(
+        &mut html,
+        format_args!(
+            r#"</tbody>
+</table>
+</section>
+
+<section>
 <h2>Probe plan</h2>
-<p>{} probe(s) · est. ${:.2} · ~{} min · drivers: {}</p>
+<p>{} probe(s) · ~{} min · drivers: {}</p>
 </section>
 
 <footer>anastylosis · tools emit evidence, never conclusions</footer>
@@ -475,7 +684,6 @@ footer {{ margin-top: 2rem; color: #6b7385; font-size: 12px; border-top: 1px sol
 </html>
 "#,
             plan.probes,
-            plan.est_usd,
             plan.est_minutes,
             if plan.drivers.is_empty() {
                 "none".to_string()

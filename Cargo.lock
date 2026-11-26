@@ -928,7 +928,7 @@ checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 
 [[package]]
 name = "rc-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "rc-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "rc-driver-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "goblin",
  "plist",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "rc-driver-game"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rc-core",
  "rc-probe",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "rc-driver-media"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rc-core",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "rc-driver-mock"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rc-core",
  "rc-probe",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "rc-driver-native"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "goblin",
  "iced-x86",
@@ -1013,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "rc-driver-web"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rc-core",
  "rc-models",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "rc-emit"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rc-core",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "rc-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rc-core",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "rc-gate"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rc-core",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ingest"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rc-core",
  "serde",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "rc-mcp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rc-core",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "rc-models"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "rc-probe"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rc-core",
  "rc-ingest",

@@ -4,13 +4,14 @@ cd "$(dirname "$0")/.."
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo run -q -p rc-cli -- --version | grep -q '1\.0\.0'
 tmp="$(mktemp -d)"
 tmp_unknown="$(mktemp -d)"
 tmp_web="$(mktemp -d)"
 tmp_native="$(mktemp -d)"
 trap 'rm -rf "$tmp" "$tmp_unknown" "$tmp_web" "$tmp_native"' EXIT
 cargo run -q -p rc-cli -- probe crates/rc-cli/tests/fixtures/sample.elf | grep -q ELF
-cargo run -q -p rc-cli -- run crates/rc-cli/tests/fixtures/sample.mp4 --level L2 --yes --out "$tmp"
+cargo run -q -p rc-cli -- run crates/rc-cli/tests/fixtures/sample.mp4 --level L2 --allow-exec --yes --out "$tmp"
 test -f "$tmp/evidence.jsonl"
 test -f "$tmp/spec.md"
 test -f "$tmp/report.html"

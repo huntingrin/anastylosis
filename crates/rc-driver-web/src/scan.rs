@@ -15,10 +15,19 @@ pub const MAX_HEADINGS: usize = 40;
 pub const MAX_SCRIPT_SRCS: usize = 30;
 pub const MAX_STYLESHEET_HREFS: usize = 20;
 pub const MAX_IMAGES: usize = 30;
+/// Media references captured from the document before the driver caps fetches.
+pub const MAX_MEDIA_REFS: usize = 24;
 pub const MAX_PALETTE: usize = 12;
 pub const MAX_FONTS: usize = 8;
 /// Class tokens that look like Tailwind utilities before we call it Tailwind.
 pub const TAILWIND_TOKEN_THRESHOLD: usize = 30;
+
+/// One media reference found in the document, in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaRef {
+    pub tag: String,
+    pub src: String,
+}
 
 /// Facts observed from one HTML document.
 #[derive(Debug, Default)]
@@ -38,6 +47,9 @@ pub struct HtmlFacts {
     pub stylesheet_hrefs: Vec<String>,
     pub image_count: usize,
     pub images: Vec<Value>,
+    /// `<video>`, `<source>`, `<audio>`, `<embed>` and `<img>` sources, in
+    /// document order and deduped by raw `src`.
+    pub media_refs: Vec<MediaRef>,
     pub form_count: usize,
     pub data_attribute_count: usize,
     /// Number of class tokens that look like utility classes.
@@ -68,6 +80,21 @@ fn element_text(element: &scraper::ElementRef<'_>) -> String {
 
 fn non_empty(value: Option<&str>) -> Option<String> {
     value.map(norm).filter(|text| !text.is_empty())
+}
+
+/// Record one media `src` in document order, deduped and capped.
+fn push_media_ref(facts: &mut HtmlFacts, tag: &str, src: Option<&str>) {
+    let src = src.unwrap_or("").trim();
+    if src.is_empty() || facts.media_refs.len() >= MAX_MEDIA_REFS {
+        return;
+    }
+    if facts.media_refs.iter().any(|known| known.src == src) {
+        return;
+    }
+    facts.media_refs.push(MediaRef {
+        tag: tag.to_string(),
+        src: src.to_string(),
+    });
 }
 
 pub fn parse_html(body: &str, base: &Url) -> HtmlFacts {
@@ -157,11 +184,26 @@ pub fn parse_html(body: &str, base: &Url) -> HtmlFacts {
 
     for element in document.select(&selector("img")) {
         facts.image_count += 1;
+        let src = element.value().attr("src").unwrap_or("").trim().to_string();
         if facts.images.len() < MAX_IMAGES {
-            let src = element.value().attr("src").unwrap_or("").trim().to_string();
             let alt = element.value().attr("alt").unwrap_or("").trim().to_string();
             facts.images.push(json!({"src": src, "alt": alt}));
         }
+        push_media_ref(&mut facts, "img", Some(&src));
+    }
+
+    for element in document.select(&selector("video")) {
+        push_media_ref(&mut facts, "video", element.value().attr("src"));
+        push_media_ref(&mut facts, "video[poster]", element.value().attr("poster"));
+    }
+    for element in document.select(&selector("source")) {
+        push_media_ref(&mut facts, "source", element.value().attr("src"));
+    }
+    for element in document.select(&selector("audio")) {
+        push_media_ref(&mut facts, "audio", element.value().attr("src"));
+    }
+    for element in document.select(&selector("embed")) {
+        push_media_ref(&mut facts, "embed", element.value().attr("src"));
     }
 
     facts.form_count = document.select(&selector("form")).count();
