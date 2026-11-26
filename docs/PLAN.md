@@ -62,36 +62,48 @@ Media at L2 only: container facts, track layout, codec metadata, embedded
 thumbnails. Deliberately capped: reconstructing media is not in scope, so the
 driver observes rather than emits.
 
-### M5 — cross-domain crossover demo — done
+### M5 — cross-domain crossover — done
 
-A web page embeds a video. The web driver discovers the reference; the media
-driver probes the **same artifact hash**. The demo shows one ledger with two
-domains' claims over one asset, including a counter-claim when the page and
-the container disagree. This is the proof that domains compose through hashes,
-not through glue code.
+A web page embeds a video. The web scan records `<video>`, `<source>`,
+`<audio>`, `<embed>` and `<img>` references; the driver fetches up to eight
+media bodies (32 MiB per asset, 8 assets, mp4/m4v/mov/png/jpg/jpeg) into the
+content-addressed store. Each request is capped at 30 s inside a 60 s probe
+pot; the pot, not the per-request cap, is the real bound. The engine then creates a child node per fetched body, adds a
+`references` edge, and runs every accepting driver over the child with
+`allow_exec=false`; each page with fetched references gets one
+`artifact.references` claim and the report counts the resulting nodes and
+edges. Two domains' claims therefore sit in one ledger over hashes, not glue
+code. Media itself stays at L2.
 
-### M6-M7 — rc-driver-game — L2/asset L3 done, L4 later
+### M6-M7 — rc-driver-game — L2 evidence only; L3-L4 later
 
-Game targets: engine fingerprints (Unity/il2cpp first), asset bundles,
-scenes, and data tables at L2; staged L3-L4 reconstruction later. Expected to
-stress the depth limit and the node dedupe rules more than any other domain.
+Game targets produce L2 evidence: engine fingerprints (Unity/il2cpp first),
+archive enumeration, and an asset inventory with paths, sizes and sha256
+(`game.engine`, `game.asset_inventory`, `archive.*`). No emit stack consumes
+`game.*`, so there is no game L3 reconstruction, and no redistributable real
+Unity bundle is tested — the APK fixture path is the demo. L3-L4 reconstruction
+is future work.
 
-### M8-M9 — rc-driver-desktop — L2/L3 done, L4 later (VLM is an extension point)
+### M8-M9 — rc-driver-desktop — L2 bundle/plist; L3-L4 later
 
-Desktop apps, macOS only. Bundles, plists, frameworks, entitlements at L2,
-then a narrow emit path for resources. macOS only because the observation
-primitives (code signing, bundle layout) are platform-specific, and pretending
-otherwise would produce `I` claims dressed as `O`.
+`.app` directories are accepted: ingest locates `Contents/Info.plist` and the
+`Contents/MacOS` executable, and the engine stores both in `artifacts/`.
+Plist facts (`bundle.identifier`, `bundle.version`) are `O` claims, as are the
+Mach-O facts the driver observes for the bundle executable. Domain support is
+macOS-shaped (Mach-O parser, plist and bundle layout); the driver is registered
+on every OS but rejects anything that is not Mach-O. `--stack` remains
+`web|rust`, so there is no desktop emit path; desktop reconstruction stops at
+L2.
 
 ### M10 — v1.0 — reached
 
 Five domains at L2 (web, native, media, game, desktop). Native reaches L4
 locally through behavioral replay; web reaches L3 (emit + trace), with web L4
 blocked on browser capture. Ring 2 is offline and deterministic for the web
-stack. Asset-level game L3 and desktop L3 are in; their L4 behavioral lanes
-remain future work.
+stack. Game and desktop stop at L2 evidence: their L3 reconstruction and L4
+behavioral lanes remain future work.
 
-## Non-goals (v0.x)
+## Non-goals (v1.x)
 
 - **No DRM or login bypass.** Not a feature, not a demo, not a test.
 - **No 1:1 clone of real footage.** Media stays at L2; no reconstruction of
@@ -118,5 +130,5 @@ remain future work.
 | `rc-driver-native` | ELF/PE/Mach-O probe (goblin, iced-x86). |
 | `rc-driver-media` | MP4/PNG/JPEG probe (L2 ceiling). |
 | `rc-driver-game` | Unity/il2cpp and asset-bundle probe. |
-| `rc-driver-desktop` | macOS bundle/signing probe. |
-| `rc-cli` | Command surface, registry wiring, report rendering. |
+| `rc-driver-desktop` | macOS bundle probe; reports code-signature **presence** (LC_CODE_SIGNATURE) only, with no signature verification or entitlements. |
+| `rc-cli` | Command surface and registry wiring; prints the report path written by `rc-engine`. |

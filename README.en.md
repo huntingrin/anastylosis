@@ -20,7 +20,7 @@ The program still runs; whoever wrote it is gone. `rc` does not promise "source 
 A client hands you a Unity / Unreal / Godot package and asks: which engine, how many assets, what kinds, where does the size go? `rc` returns an asset inventory and engine fingerprint instead of "it's a game".
 
 **4. A video whose technical makeup you need to pin down.**
-You have an MP4 and need checkable technical answers: container brand, duration, track count, per-track codec, fragmented or not, whether the header is at the front (faststart), and the creation time. With ffprobe installed it also adds bitrate, frame rate and per-stream parameters. All of it goes into the evidence ledger, archivable and re-checkable. It will not tell you how a shot was produced, and it does no AI-generation attribution.
+You have an MP4 and need checkable technical answers: container brand, duration, track count, per-track codec, fragmented or not, whether the header is at the front (faststart), and the creation time. With `--allow-exec` and ffprobe installed it also adds bitrate, frame rate and per-stream parameters. All of it goes into the evidence ledger, archivable and re-checkable. It will not tell you how a shot was produced, and it does no AI-generation attribution.
 
 **5. An image you need to archive or check.**
 For a PNG or JPEG it reports format, dimensions, bit depth and color type, progressive or not, animated or not, EXIF/ICC presence, and a rough quality estimate. Useful for asset inventory, compliance records and bulk screening. It does not judge how the image was generated and does not reverse-engineer generation parameters.
@@ -36,7 +36,7 @@ anastylosis labels every claim with a confidence grade:
 - **I (Inferred)** — a judgement with support but no certainty, e.g. "this page looks like a product detail page".
 - **S (Speculative)** — a possibility, explicitly flagged as "do not rely on this", used to point at what to check next.
 
-Claims are appended, in order, to an evidence ledger (`evidence.jsonl`). It is append-only: each claim records the tool, its version and an input hash, so anyone can re-check a claim later or diff two runs.
+Claims are appended, in order, to an evidence ledger (`evidence.jsonl`). It is append-only: each claim records the tool, its version and an input hash, so anyone can re-check a claim later. `rc ledger diff <run-a> <run-b>` compares the ledger contents of two runs: it compares entries by (claim id, grade, value), so any mutated value is reported; duplicate claims that are identical in both runs cancel out, and only copies added to or removed from one side appear as deltas. Exit 0 means identical, 1 differences, 2 error.
 
 Then one hard rule: **a rebuild without acceptance is not a rebuild.**
 
@@ -69,10 +69,10 @@ Format     ELF
 Profile    unity
 Evidence   O: 1  D: 1  I: 0  S: 0
 Drivers    rc-driver-native, rc-driver-mock
-Plan       2 probes · est. $0.04 · ~2 min
+Plan       2 probes · ~2 min · model calls: none
 ```
 
-A few lines tell you what the file is, what it resembles, and what the work will cost in money and time.
+A few lines tell you what the file is, what it resembles, how many probes are planned and roughly how long they take. `probe` makes no model calls and costs nothing. For a URL target it only detects and plans — the body is not fetched, and the Artifact line reads `URL (not fetched)`.
 
 ### 3. Collect, then verify
 
@@ -81,7 +81,7 @@ rc run path/to/sample.elf --level L3 --yes --out ./out
 rc gate ./out --level L3
 ```
 
-`run` leaves four things in `./out`: the evidence ledger `evidence.jsonl`, a readable description `spec.md`, an HTML report `report.html`, and the acceptance result `gate-report.json`.
+`run` leaves four fixed things in `./out`: the evidence ledger `evidence.jsonl`, a readable description `spec.md`, an HTML report `report.html`, and the **G0 result** `gate-report.json` (sourcing and ledger integrity only). The content-addressed `artifacts/<hex>` store lives there too: for local targets it holds the analysed file, and for URL targets it also holds the fetched page, stylesheets, `/robots.txt` and referenced media bodies under their own sha256. For URL targets the page claims are re-keyed to the document hash, so their subject names the stored file; only the single `artifact.references` index claim keeps the URL-locator hash as its subject, because its job is to tie the locator to the children it pulled in. The full level checks are a separate step: `rc gate ./out --level L3` (any level from L0 to L4).
 
 `gate` prints something like this:
 
@@ -105,7 +105,7 @@ rc mcp                     # run the MCP server on stdio
 claude mcp add rc -- "$PWD/target/release/rc" mcp
 ```
 
-Once connected, the model can call `rc_probe`, `rc_run`, `rc_gate`, `rc_emit` and friends — but its results still go through the same acceptance checks. Being model-generated is not a free pass.
+Once connected, the model can call `rc_probe`, `rc_run`, `rc_gate`, `rc_emit`, `rc_ledger_diff` and friends — but its results still go through the same acceptance checks. Being model-generated is not a free pass.
 
 ## What it can and cannot do today
 
@@ -114,10 +114,12 @@ Once connected, the model can call `rc_probe`, `rc_run`, `rc_gate`, `rc_emit` an
 | Target | Where it stands | What that means |
 | --- | --- | --- |
 | Web | **L3** | Fetches the page, records structure and styles, fingerprints the stack, optionally asks a model what the page is for; emits an offline web draft with a source trace. Web L4 needs real-browser behavioural capture, which is not shipped. |
-| Native (ELF/PE/Mach-O) | **L3**, L4 local-only | Static parsing of imports, sections, strings, architecture and language; L4 behavioural replay runs the target only when you pass `--allow-exec`. |
-| Game | **L2 + asset L3** | Unity/Unreal/Godot fingerprints and an asset inventory. Full game L4 reconstruction is future work. |
-| Desktop (macOS) | **L3** | Bundles, configuration files, frameworks, code signing. Behavioural L4 is future work. |
+| Native (ELF/PE/Mach-O) | **L3**, L4 local-only | Static parsing of imports, sections, strings, architecture and language; a fat Mach-O additionally yields `binary.universal` (slice count and slices), with scalar `binary.*` taken from one fixed primary slice. L4 behavioural replay runs the target only when you pass `--allow-exec`. |
+| Game | **L2** | Unity/Unreal/Godot fingerprints plus archive entries and an asset inventory (path, size, sha256) — evidence, not a rebuild. No emit stack consumes `game.*`, so game reconstruction stops at L2. |
+| Desktop | **L2** | Accepts `.app` directories, reads `Contents/Info.plist` and the `Contents/MacOS` executable, and reports plist identifier and version as `O` claims; Mach-O header facts are `app.macho.*`, and a fat binary additionally yields `app.macho.universal` (slice count, primary slice, slices). Support is macOS-shaped (Mach-O parser, bundle/plist layout); the driver is registered on every OS but accepts only Mach-O. There is no desktop emit stack (`--stack` is `web` or `rust`), so desktop reconstruction stops at L2. |
 | Image / video | **L2 only** | Container and pixel/stream facts. Media reconstruction is deliberately not attempted. |
+
+Execution has a single switch: `--allow-exec` on `run` and `gate`. On `run` it governs both the native behavioural smoke and the media driver's ffprobe/ffmpeg spawns. On `gate` it only governs replay of the `cases.json` behavioural cases and does not touch media tools. Without it nothing is executed; media records a claim marked skipped rather than pretending the probe ran.
 
 Stated plainly, what it **cannot** do right now:
 
@@ -165,11 +167,11 @@ Almost never. Two cases only: fetching a web page (which is the forensics itself
 No. No local models, no training, an ordinary laptop is enough.
 
 **What does it cost?**
-Model calls are pay-per-use and only happen if you configure a key. Each target has a default $2 budget; exceeding it skips the optional model steps and notes that in the ledger, so it cannot run away.
+Model calls are pay-per-use and only happen if you configure a key. Each target has a default $2 budget; exceeding it skips the optional model steps and notes that in the ledger, so it cannot run away. The run directory's `calls.jsonl` records every model-call attempt — successful, budget-skipped and failed alike; `probe` makes no model calls and writes no record.
 
 ## Status and license
 
-- Version **v1.0**, with **128 tests** covered by the verify script: formatting, static checks, and end-to-end forensics and rebuild paths.
+- Version **1.0.0**. The test count is not fixed; the contract is `bash scripts/verify.sh` exiting 0, covering formatting, static checks, and end-to-end forensics and rebuild paths.
 - Licensed under **Apache-2.0**, see [LICENSE](LICENSE).
 - Currently a **private preview**: interfaces may change; trial use and feedback welcome.
 - The only supported check: `bash scripts/verify.sh`.

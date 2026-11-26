@@ -46,7 +46,7 @@ letters `O`, `D`, `I`, `S`.
   "grade": "o",
   "evidence": ["sha256:<hex>"],
   "counter": [],
-  "method": { "tool": "rc-ingest", "version": "0.1.0", "params": {} },
+  "method": { "tool": "rc-ingest", "version": "1.0.0", "params": {} },
   "inputs_hash": "sha256:<hex>",
   "created_at": "2026-11-25T00:00:00Z"
 }
@@ -69,8 +69,34 @@ letters `O`, `D`, `I`, `S`.
 - On disk: `evidence.jsonl`, one compact JSON object per line, in insertion
   order.
 - `Ledger::write_jsonl` / `Ledger::load` are the only persistence paths.
+- `rc ledger show <dir>` prints one claim per line. `rc ledger diff <a> <b>`
+  compares two run directories as content, not as file bytes: claims are
+  grouped by `(subject, predicate)` and each group is compared as a multiset of
+  `(id, grade, value)`. Equal entries cancel; a value or grade changed under the
+  same id is a `changed` row; surplus entries are `added`/`removed`. A mutated
+  value and a duplicated `(subject, predicate)` claim are therefore both
+  detected. Exit codes are diff(1)-style: 0 identical, 1 differences, 2 error.
+  A `changed` row prints `subject  predicate  grade-old->grade-new  value-old
+  -> value-new  id`; values longer than 60 characters are truncated with `…`,
+  and the id appears as `[old -> new]` only when the change altered the
+  content-derived id (a grade or value edit keeps the old one).
 - Artifacts are content-addressed under `<out>/artifacts/<hex>`; the file name
-  is the digest without the `sha256:` prefix.
+  is the digest without the `sha256:` prefix. For a local target the store
+  holds the analysed file (and, for a bundle, the executable and its plist).
+  For a URL target it holds the fetched page, stylesheets, `/robots.txt` and
+  referenced media bodies under their own digests. Page claims are re-keyed to
+  the document hash, so their subject names the stored file, not the locator;
+  the single `artifact.references` index claim keeps the URL-locator hash as
+  its subject, because it ties the locator to the children it pulled in. Only
+  the first three declared stylesheets (`MAX_STYLESHEETS = 3`) are processed,
+  while `html.stylesheets` may list up to 20 declared hrefs. Each of those
+  three yields exactly one claim, `style.ref` or `style.ref.skipped` (with a
+  `parse:`, `http NNN`, `transport:` or `cross-origin:` reason), so a page's
+  claim count does not depend on which fetches succeeded. When sheets are
+  declared but no body is fetched, `css.size`, `css.palette`,
+  `css.font_families` and `css.rule_count` are emitted at `I` grade with reason
+  `no stylesheet body was fetched`, rather than fabricated from an empty corpus
+  or dropped.
 
 ## 4. Format sniff table (L0)
 
@@ -121,12 +147,26 @@ Rules:
   child that would land below the limit.
 - **Hash dedupe**: a node is identified by its artifact hash; inserting the
   same hash twice returns `false` and changes nothing.
-- **Unclaimed nodes are legal.** M0 does not enumerate archive entries (no zip
-  crate), so a ZIP/APK graph may contain only its root. The child-node and
+- **Unclaimed nodes are legal.** M0 does not enumerate archive entries
+  (`zip` is only a dependency for archive metadata), so a ZIP/APK graph may
+  contain only its root. The child-node and
   edge machinery exists so M1 can fill it without a schema change.
-- URLs are not fetched in M0. They produce one `I`-grade `target.web` claim, a
-  `web` profile, `detect: I`, and `driver: rc-driver-web`. The probe planner
-  notes that the driver is not installed and plans zero probes.
+- URLs are not fetched by `probe`: they produce one `I`-grade `target.web`
+  claim, a `web` profile, `detect: I`, and `driver: rc-driver-web`. The probe
+  planner notes that the driver is not installed and plans zero probes; the CLI
+  prints `URL (not fetched)` in place of a size. `rc run` does fetch, and then
+  the page claims are keyed by the fetched document hash.
+- A fat Mach-O yields one `O` claim `binary.universal` with
+  `{count, slices[{arch, cpusubtype, bits, offset, size}]}`. Scalar `binary.*`
+  claims describe one deterministic primary slice only: arm64e, then arm64,
+  then x86_64, otherwise the first slice in order.
+- A directory is a bundle target when its name ends `.app` or it contains
+  `Contents/Info.plist`. The root node points at the `Contents/MacOS`
+  executable, `target.bundle` records the bundle and plist paths, and the
+  desktop driver adds `O` `bundle.*` claims from the plist and `app.macho.*`
+  facts from the executable. A fat Mach-O also yields
+  `app.macho.universal` with `{count, primary, slices}`; scalar facts follow
+  the native primary-slice policy and use the native arch labels (`aarch64`).
 - `claims` on the graph is the evidence produced during classification. It is
   not part of the identity of the graph.
 
@@ -168,6 +208,16 @@ Level ladder: `L0`/`L1` run G0; `L2` adds G1; `L3` adds G5 (missing
 `rebuilt/trace.json` is `not_run:` rather than a failure); `L4` adds G2, G3
 and G4. G4 never spawns anything unless the caller passes `allow_exec`.
 
+`rc run` always writes the **G0** report as `gate-report.json`. Full level
+gates are requested separately with `rc gate <run-dir> --level L0..L4`.
+
+`allow_exec` is a single flag on `run` and `gate`, but it has different scope
+at each. On `run` it covers the native behavioural smoke **and** the media
+driver's optional ffprobe / ffmpeg spawns. On `gate` it covers only replay of
+the recorded behavioural cases (G4) and does not pass exec permission to media
+tools. Without it the engine and drivers spawn nothing; media records
+`media.ffprobe.skipped` and stops its external enrichment there.
+
 G0 output (`gate-report.json`):
 
 ```json
@@ -187,12 +237,19 @@ to id integrity.
 ## 9. Spec and report
 
 - `spec.md` is a **projection** of the ledger: nodes grouped by subject,
-  assets listed by hash, behaviors listed as cases. It is never authoritative;
-  deleting it loses nothing.
+  assets listed by hash, behaviors listed as cases. For a URL target its header
+  states both the ledger-subject count and the target-graph node count that
+  `report.html` shows, because the two files group differently. It is never
+  authoritative; deleting it loses nothing.
 - `report.html` is a self-contained view of the same ledger plus the G0 result.
   No scripts, no external assets.
-- `rc run` writes exactly four files: `evidence.jsonl`, `spec.md`,
-  `report.html`, `gate-report.json`, plus the content-addressed artifact store.
+- `rc run` always writes four files: `evidence.jsonl`, `spec.md`,
+  `report.html` and `gate-report.json`, plus the content-addressed artifact
+  store. `gate-report.json` holds the G0 result only. Two files are
+  conditional: `cases.json` when behavioral cases were recorded, and
+  `calls.jsonl` when a model client with a recorder ran a call. That recorder
+  appends every call record, including budget skips and failures (`ok: false`
+  with the error), not only successful calls.
 
 ## 10. Level semantics
 
@@ -201,8 +258,8 @@ to id integrity.
 | L0 | Hash, size, magic-byte format. |
 | L1 | L0 + string fingerprints and profile hints. |
 | L2 | L1 + driver probes (all six drivers). |
-| L3 | Ring 2 for understanding: `rc emit` scaffolds `rebuilt/`; G5 traces it or reports `not_run`. |
-| L4 | G2-G4 enforce evidence resolution, contradiction checks and behavioral replay; native targets may be executed only with `--allow-exec`. |
+| L3 | Ring 2 for understanding: `rc emit` scaffolds `rebuilt/` (`--stack web` or `rust`; no game or desktop stack); G5 traces it or reports `not_run`. |
+| L4 | G2-G4 enforce evidence resolution, contradiction checks and behavioral replay; native targets may be executed, and media tools spawned, only with `--allow-exec`. |
 
 ## 11. Behavioral smoke case (L3/L4)
 
@@ -224,7 +281,9 @@ and appends one behavior case to the spec:
 
 Without `--allow-exec` nothing is executed. If the process cannot start (or
 times out), the engine records an `I` claim `behavior.error` and continues; a
-failed smoke never fails the run.
+failed smoke never fails the run. The same switch gates the media driver's
+external tools: without it media records `media.ffprobe.skipped` and does not
+look for ffmpeg.
 
 At L4, G3 enforces claim value agreement and rejects counter-evidence that is
 also asserted as observed. G4 replays the recorded behavioral cases and
