@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Default graph depth. Root is depth 0, so at most four nested levels.
 pub const DEFAULT_DEPTH_LIMIT: usize = 4;
@@ -389,23 +389,24 @@ pub fn bundle_info_plist(path: &Path) -> Option<PathBuf> {
 
 /// The executable a bundle's root node should point at: the plist's
 /// `CFBundleExecutable` when the plist is XML and readable, else the single
-/// regular file under `Contents/MacOS`.
+/// regular file under `Contents/MacOS`. Either path must resolve inside
+/// `Contents/MacOS`; the plist value is untrusted input.
 fn bundle_executable(root: &Path) -> Result<PathBuf, IngestError> {
     let macos = root.join("Contents/MacOS");
     let declared = bundle_info_plist(root)
         .and_then(|path| fs::read(path).ok())
         .and_then(|bytes| xml_string_field(&bytes, "CFBundleExecutable"));
     if let Some(name) = declared {
-        let candidate = macos.join(name);
-        if candidate.is_file() {
+        if let Some(candidate) = declared_executable(&macos, &name) {
             return Ok(candidate);
         }
     }
 
+    let macos_dir = fs::canonicalize(&macos).map_err(|e| io_error(&macos, e))?;
     let mut entries: Vec<PathBuf> = fs::read_dir(&macos)
         .map_err(|e| io_error(&macos, e))?
         .filter_map(Result::ok)
-        .map(|entry| entry.path())
+        .filter_map(|entry| confined_to(&macos_dir, &entry.path()))
         .filter(|path| path.is_file())
         .collect();
     entries.sort();
@@ -416,6 +417,25 @@ fn bundle_executable(root: &Path) -> Result<PathBuf, IngestError> {
         .into_iter()
         .find(|path| has_macho_magic(path))
         .ok_or_else(|| IngestError::Unsupported(format!("no executable in {}", macos.display())))
+}
+
+/// Resolve a declared `CFBundleExecutable`: it must be a bare file name (no
+/// absolute path, separator, `.` or `..`) whose canonical form stays inside the
+/// bundle's `Contents/MacOS`, so a symlinked entry cannot escape.
+fn declared_executable(macos: &Path, name: &str) -> Option<PathBuf> {
+    let mut parts = Path::new(name).components();
+    match (parts.next(), parts.next()) {
+        (Some(Component::Normal(part)), None) if part == name => {}
+        _ => return None,
+    }
+    let macos_dir = fs::canonicalize(macos).ok()?;
+    confined_to(&macos_dir, &macos.join(name)).filter(|path| path.is_file())
+}
+
+/// Canonical `candidate` when it resolves inside the canonical `dir`.
+fn confined_to(dir: &Path, candidate: &Path) -> Option<PathBuf> {
+    let candidate = fs::canonicalize(candidate).ok()?;
+    candidate.starts_with(dir).then_some(candidate)
 }
 
 fn has_macho_magic(path: &Path) -> bool {
@@ -541,6 +561,43 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rc-cli/tests/fixtures")
     }
 
+    fn plist_xml(executable: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>{executable}</string>
+<key>CFBundleIdentifier</key><string>com.example.fixture</string>
+</dict></plist>"#
+        )
+    }
+
+    /// A minimal `.app` with one real executable, `Contents/MacOS/Fixture`.
+    fn bundle_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "rc-ingest-{tag}-{}-{stamp}.app",
+            std::process::id()
+        ));
+        let macos = root.join("Contents/MacOS");
+        fs::create_dir_all(&macos).expect("macos dir");
+        fs::copy(
+            std::env::current_exe().expect("current exe"),
+            macos.join("Fixture"),
+        )
+        .expect("copy exe");
+        fs::write(root.join("Contents/Info.plist"), plist_xml("Fixture")).expect("write plist");
+        (root, macos)
+    }
+
+    fn classify_uri(root: &Path) -> String {
+        let graph = Ingest::default()
+            .classify(root.to_str().expect("utf8 path"))
+            .expect("classify bundle");
+        graph.nodes[0].artifact.uri.clone()
+    }
+
     #[test]
     fn sniff_matrix_covers_all_fixtures() {
         let cases = [
@@ -640,6 +697,51 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn absolute_cf_bundle_executable_is_ignored() {
+        let (root, _macos) = bundle_fixture("absolute");
+        fs::write(root.join("Contents/Info.plist"), plist_xml("/bin/sh")).expect("write plist");
+
+        let uri = classify_uri(&root);
+        assert!(uri.ends_with("Contents/MacOS/Fixture"), "got {uri}");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn parent_dir_cf_bundle_executable_cannot_escape_macos() {
+        let (root, _macos) = bundle_fixture("dotdot");
+        let decoy = root.join("Contents/Evil");
+        fs::copy(std::env::current_exe().expect("current exe"), &decoy).expect("copy decoy");
+        fs::write(root.join("Contents/Info.plist"), plist_xml("../Evil")).expect("write plist");
+
+        let uri = classify_uri(&root);
+        assert!(uri.ends_with("Contents/MacOS/Fixture"), "got {uri}");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_executable_outside_macos_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let (root, macos) = bundle_fixture("symlink");
+        let outside = root.with_extension("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        let outside_exe = outside.join("Outside");
+        fs::copy(std::env::current_exe().expect("current exe"), &outside_exe)
+            .expect("copy outside exe");
+        // Sorts before Fixture, so an unconfined fallback would pick it.
+        symlink(&outside_exe, macos.join("AAA")).expect("symlink outside");
+        fs::write(root.join("Contents/Info.plist"), plist_xml("AAA")).expect("write plist");
+
+        let uri = classify_uri(&root);
+        assert!(uri.ends_with("Contents/MacOS/Fixture"), "escaped to {uri}");
+
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
     }
 
     #[test]

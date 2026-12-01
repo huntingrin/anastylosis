@@ -462,6 +462,20 @@ fn pe_entry_offset(pe: &goblin::pe::PE<'_>, rva: u32) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 fn probe_fat(artifact: &Artifact, bytes: &[u8], multi: &goblin::mach::MultiArch<'_>) -> Vec<Claim> {
+    // `nfat_arch` is attacker-controlled and goblin parses the architecture
+    // headers lazily, so the count must be checked against the bytes actually
+    // read before anything is preallocated for it.
+    if !fat_arch_count_fits(bytes, multi.narches) {
+        return vec![error_claim(
+            artifact,
+            format!(
+                "fat mach-o header claims {} slices, too many for {} bytes",
+                multi.narches,
+                bytes.len()
+            ),
+        )];
+    }
+
     let mut arches = Vec::with_capacity(multi.narches);
     for arch in multi.iter_arches() {
         match arch {
@@ -526,6 +540,16 @@ fn probe_fat(artifact: &Artifact, bytes: &[u8], multi: &goblin::mach::MultiArch<
         "fat mach-o contains no supported architecture",
     ));
     claims
+}
+
+/// Whether `narches` fat headers (20 bytes each, after the 8-byte header) fit
+/// in `bytes`. Rejects counts that cannot describe real input, so a malformed
+/// header cannot force a huge allocation.
+fn fat_arch_count_fits(bytes: &[u8], narches: usize) -> bool {
+    const FAT_HEADER_SIZE: usize = 8;
+    const FAT_ARCH_SIZE: usize = 20;
+    let available = bytes.len().saturating_sub(FAT_HEADER_SIZE);
+    narches <= available / FAT_ARCH_SIZE
 }
 
 /// Arch label for a fat slice. arm64e shares `CPU_TYPE_ARM64` with arm64 but
@@ -1137,6 +1161,36 @@ mod tests {
         let rerun_ids: Vec<&str> = rerun.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, rerun_ids, "claim ids must be deterministic");
         assert_eq!(claim(&rerun, "binary.universal").value, universal.value);
+    }
+
+    #[test]
+    fn fat_header_with_absurd_slice_count_errors_without_allocating() {
+        // A fat header claiming u32::MAX slices in a 72-byte file: the count
+        // must be rejected from the real input size, not preallocated.
+        let mut bytes = vec![0xca, 0xfe, 0xba, 0xbe];
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 64]);
+        let mut file = tempfile::NamedTempFile::new().expect("temp file");
+        file.write_all(&bytes).expect("write malformed fat header");
+        file.flush().expect("flush malformed fat header");
+
+        let artifact = Artifact::new(
+            Hash::of_bytes(&bytes),
+            file.path().to_string_lossy().to_string(),
+            bytes.len() as u64,
+            Format::MachO,
+        );
+        let claims = NativeDriver.probe(&artifact);
+        assert_eq!(claims.len(), 1, "got {:?}", claims);
+        assert_eq!(claims[0].predicate, "probe.error");
+        assert_eq!(claims[0].grade, Grade::I);
+        assert!(
+            claims[0].value["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("slices")),
+            "unexpected error: {}",
+            claims[0].value
+        );
     }
 
     #[test]
